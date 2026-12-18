@@ -8,16 +8,16 @@
 # dependency raised its own MSRV during a routine `cargo add`; this script exists so it cannot
 # happen quietly again.
 #
-# Requires rustup toolchains 1.85.1, 1.87.0 and 1.89.0.
-#   rustup toolchain install 1.85.1 1.87.0 1.89.0
+# Requires rustup toolchains 1.85.1, 1.87.0, 1.88.0 and 1.89.0.
+#   rustup toolchain install 1.85.1 1.87.0 1.88.0 1.89.0
 #
 # Exit code is non-zero if any claimed floor stops building.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tmp  = Join-Path ([System.IO.Path]::GetTempPath()) ("zipcore-msrv-" + [guid]::NewGuid().ToString('N'))
 
-# The lockfile is deliberately excluded: the oldest Cargo cannot parse a v4 lock, and the point of
-# this check is that *dependency resolution* also works on the old toolchain.
+# The lockfile is deliberately excluded so dependency *resolution* runs fresh on every old
+# toolchain and catches a manifest requirement that would silently raise the floor.
 $copy = Join-Path $tmp 'crate'
 New-Item -ItemType Directory -Force -Path $copy | Out-Null
 robocopy $root $copy /E /XD target review .git .github /XF Cargo.lock /NFL /NDL /NJH /NJS /NC /NS | Out-Null
@@ -29,7 +29,7 @@ $cases = @(
   @{ Toolchain = '1.85.1'; Features = 'zstd';                                Label = 'zstd' }
   @{ Toolchain = '1.89.0'; Features = 'aes-crypto';                          Label = 'aes-crypto' }
   @{ Toolchain = '1.85.1'; Features = 'ppmd';                                Label = 'ppmd' }
-  @{ Toolchain = '1.85.1'; Features = 'lzma';                                Label = 'lzma' }
+  @{ Toolchain = '1.88.0'; Features = 'lzma';                                Label = 'lzma' }
   @{ Toolchain = '1.87.0'; Features = 'deflate64';                           Label = 'deflate64' }
 )
 

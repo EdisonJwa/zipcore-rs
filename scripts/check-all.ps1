@@ -53,17 +53,17 @@ foreach ($case in $matrix) {
     $label = $case.Label
     Step "test [$label]" {
         if ([string]::IsNullOrEmpty($features)) {
-            & cargo test --quiet
+            & cargo test --quiet --locked
         } else {
-            & cargo test --quiet --features $features
+            & cargo test --quiet --locked --features $features
         }
     }
 }
 
-Step 'doctests' { & cargo test --doc --quiet --all-features }
-Step 'clippy' { & cargo clippy --all-targets --all-features --quiet -- -D warnings }
+Step 'doctests' { & cargo test --doc --quiet --locked --all-features }
+Step 'clippy' { & cargo clippy --locked --all-targets --all-features --quiet -- -D warnings }
 Step 'rustfmt' { & cargo fmt --all -- --check }
-Step 'docs' { & cargo doc --no-deps --all-features --quiet }
+Step 'docs' { & cargo doc --locked --no-deps --all-features --quiet }
 
 # Each of these was a real CI failure at least once.
 Step 'no unsafe in src/' {
@@ -75,16 +75,23 @@ Step 'no unsafe in src/' {
     }
 }
 Step 'README examples' { python scripts/check-readme-examples.py }
-Step 'dependency budget (default build stays at 3)' {
-    $count = (& cargo tree --edges normal --depth 1 2>$null | Select-Object -Skip 1 | Measure-Object).Count
+Step 'dependency budget (default build stays at 5)' {
+    $count = (& cargo tree --locked --edges normal --depth 1 2>$null | Select-Object -Skip 1 | Measure-Object).Count
     Write-Host "  direct dependencies: $count"
-    if ($count -gt 3) { throw "default build grew to $count dependencies" }
+    if ($count -gt 5) { throw "default build grew to $count dependencies" }
+}
+Step 'cargo audit (crate)' { & cargo audit }
+Step 'cargo audit (fuzz)' { & cargo audit --file fuzz/Cargo.lock }
+Step 'fuzz lockfile and targets' {
+    & cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'fuzz metadata resolution failed' }
+    & cargo check --locked --manifest-path fuzz/Cargo.toml --bins --quiet
 }
 
 if (-not $Quick) {
     Step 'MSRV rows' { & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/msrv-check.ps1 }
     Step 'package contents' {
-        $out = & cargo package --list --offline 2>&1 | Out-String
+        $out = & cargo package --list --offline --locked 2>&1 | Out-String
         $leaks = $out -split "`n" | Where-Object { $_ -match 'ANALYSIS|/zz_|CODE_REVIEW' }
         if ($leaks) { $leaks | ForEach-Object { Write-Host "  LEAK: $_" }; throw 'leaked files' }
     }

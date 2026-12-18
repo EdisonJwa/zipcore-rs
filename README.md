@@ -1,12 +1,12 @@
 # zipcore
 
-**A ZIP reader and writer you can audit in an afternoon: no `unsafe`, three direct dependencies, and every failure a named error.**
+**A ZIP reader and writer you can audit in an afternoon: no `unsafe`, five direct dependencies, and every failure a named error.**
 
 [![Crates.io](https://img.shields.io/crates/v/zipcore.svg)](https://crates.io/crates/zipcore)
 [![Downloads](https://img.shields.io/crates/d/zipcore.svg)](https://crates.io/crates/zipcore)
 [![Documentation](https://docs.rs/zipcore/badge.svg)](https://docs.rs/zipcore)
 [![CI](https://github.com/EdisonJwa/zipcore-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/EdisonJwa/zipcore-rs/actions/workflows/ci.yml)
-[![dependencies](https://img.shields.io/badge/dependencies-3-brightgreen.svg)](#why-zipcore)
+[![dependencies](https://img.shields.io/badge/dependencies-5-brightgreen.svg)](#why-zipcore)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![unsafe](https://img.shields.io/badge/unsafe-forbidden-success.svg)](SECURITY.md)
 
@@ -39,10 +39,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Why zipcore
 
-**Three direct dependencies.** The default build depends on `miniz_oxide`, `crc32fast` and
-`getrandom` — five crates after transitive resolution, all pure Rust, no C toolchain, no build script
-that compiles anything. A ZIP parser reads attacker-controlled bytes, so its dependency tree is attack
-surface; this one fits on one screen.
+**Five direct dependencies.** The default build depends on `cap-primitives` for directory-relative
+filesystem operations, `zeroize` for password and key scrubbing, `miniz_oxide` for DEFLATE,
+`crc32fast` for CRC-32, and `getrandom` for OS randomness. That resolves to 18 external packages in
+total, all Rust source, with no C toolchain or native-code build step. A ZIP parser reads
+attacker-controlled bytes, so its dependency tree is attack surface. This one fits on one screen.
 
 **No `unsafe`, enforced in CI.** `#![forbid(unsafe_code)]` on the crate, plus a workflow step that
 greps `src/` for the keyword rather than trusting the attribute. For scale: `zip` 9.0.5 contains 27
@@ -50,20 +51,20 @@ greps `src/` for the keyword rather than trusting the attribute. For scale: `zip
 
 **Errors you can match on.** Every failure is a named variant, and `Error::kind()` groups them into
 categories (`Malformed`, `Unsupported`, `Password`, `LimitExceeded`, `IntegrityFailure`, …) so a
-caller decides what to do without string-matching. A corrupt archive is never returned as data, and a
-failed extraction never leaves a partial file behind.
+caller decides what to do without string-matching. A corrupt archive is never returned as data, and
+a failed extraction leaves no partial file behind in the default atomic mode.
 
 **Behaviour is specified and tested.** Every limit has a documented default, and every failure is a
-named error variant rather than a number or a silent truncation. 251 tests plus 7 doctests cover the
+named error variant rather than a number or a silent truncation. 300 tests plus 7 doctests cover the
 `--all-features` build, a deterministic suite corrupts valid archives 5,500 ways and requires zero
-panics, a `cargo-fuzz` target runs in CI, and encryption is checked against real 7-Zip 25.01 and
+panics, two `cargo-fuzz` targets run in CI, and encryption is checked against real 7-Zip 25.01 and
 `pyzipper` 0.4.0 archives.
 
 ### Comparison with `zip` 9.0.5
 
 | | zipcore | `zip` 9.0.5 |
 | --- | --- | --- |
-| Direct dependencies enabled by default | **3** | 17 of 25 declared |
+| Direct dependencies enabled by default | **5** | 17 of 25 declared |
 | `unsafe` in `src/` | **0** | 27 occurrences |
 | Archive comment / append / copy without recompressing | **yes** | yes |
 | Codec breadth | Stored, Deflate, Zstd; decode Deflate64, LZMA, XZ, PPMd, Bzip2 | broader, including the legacy DOS methods |
@@ -93,12 +94,13 @@ Optional capability is opt-in, each feature a deliberate trade of dependency sur
 | `zstd` | 1 direct dep (`zstd`, builds C via `zstd-sys`) | read and write method 93, plus `tar.zst` |
 | `bzip2` | 1 (`bzip2` with the pure-Rust `libbz2-rs-sys` backend) | read method 12 |
 | `deflate-zlib-rs` | 1 (`flate2` with the `zlib-rs` backend, pure Rust) | ~2× faster Deflate compression |
-| `aes-crypto` | 6 (`aes`, `ctr`, `hmac`, `sha1`, `pbkdf2`, `zeroize`) | WinZip AES-128/256, read and write |
+| `aes-crypto` | 6 (`aes`, `ctr`, `hmac`, `sha1`, `pbkdf2`, `ctutils`) | WinZip AES: read 128/192/256, write 128/256 |
 | `deflate64` | 1 (`deflate64`, pure Rust) | read method 9 |
-| `lzma` | 1 (`lzma-rs`, pure Rust) | read method 14 (LZMA) and 95 (XZ) |
+| `lzma` | 1 (`lzma-rust2`, pure Rust) | read method 14 (LZMA) and 95 (XZ) |
 | `ppmd` | 1 (`ppmd-rust`, pure Rust) | read method 98 |
 
-Traditional PKWARE ("ZipCrypto") encryption needs no feature. A method the build cannot handle fails
+`zeroize` is unconditional because ZipCrypto also uses keys. Traditional PKWARE ("ZipCrypto")
+encryption needs no feature. A method the build cannot handle fails
 with an error that names it and points at the feature:
 
 ```text
@@ -106,10 +108,10 @@ entry `data.bin` uses compression method 93 (zstd), which this build does not su
 rebuild with the `zstd` feature to enable it
 ```
 
-**Compiler requirements.** Rust 1.85 or later for the default build; `deflate64` raises that to 1.87
-and `aes-crypto` to 1.89. This floor is not a selling point — it is simply what the dependencies need
-today, and it rises when they do. `scripts/msrv-check.ps1` builds one job per row so a dependency bump
-cannot move it silently.
+**Compiler requirements.** Rust 1.85 or later for the default build. `deflate64` raises that to 1.87,
+`lzma` to 1.88 through its XZ/SHA-2 dependency, and `aes-crypto` to 1.89. This floor is not a selling
+point — it is simply what the dependencies need today, and it rises when they do.
+`scripts/msrv-check.ps1` builds one job per row so a dependency bump cannot move it silently.
 
 ## Reading
 
@@ -319,9 +321,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Names are sanitised before any path is built**: absolute paths, drive prefixes, `..` traversal,
   alternate data streams, and Windows device names in every spelling Win32 resolves — `CON`/`NUL`,
   `COM0`–`COM9`, `LPT0`–`LPT9`, `CONIN$`/`CONOUT$`/`CLOCK$`, and the superscript-digit variants.
-- **Containment is checked on the filesystem, not just the string.** The destination is canonicalised
-  and a write whose resolved target lands outside it is refused, which is what covers a pre-existing
-  junction or file symlink already planted in the destination.
+- **Containment is enforced with open directory handles.** Each path component is resolved relative to
+  its parent handle and opened without following links, so a pre-existing junction or file symlink
+  already planted in the destination cannot redirect a write.
 - **No partial files.** With `AtomicWrite::Enabled` (the default) each payload is written to a
   temporary sibling and renamed only after CRC-32 and size verify.
 - **Symlinks are never materialised.** A symlink entry is refused (single extraction) or skipped and
@@ -381,7 +383,6 @@ Measured against `zip` 9.0.5 on the same machine, release build with `lto = true
 | `read_entry`, whole entry | 1.41 ms | 1.60 ms | **12% faster** |
 | `by_name`, 1000 entries | 101 µs | 98 µs | parity |
 | Write, Deflate L6 | 625 ms | 289 ms | the codec, not the container |
-| Extract 500 small entries | 200 ms | 110 ms | see below |
 
 **The Deflate gap is the compressor, not the container.** Forced onto `flate2`'s pure-Rust backend —
 which *is* `miniz_oxide`, the codec used here — the two are indistinguishable (1.01×). `zip`'s
@@ -389,21 +390,24 @@ default pulls `zlib-rs`, roughly twice as fast at compressing. Enable `deflate-z
 gap on this side: on the same 36.9 MiB corpus, **625 ms → 293 ms (2.1×)**, archive size unchanged.
 Decompression stays on `miniz_oxide`, which was already the faster of the two for inflate.
 
-**Extraction pays for its guarantees.** Each entry costs a `rename` plus a containment
-canonicalisation. `AtomicWrite::Disabled` skips the rename for archives you trust: **200 ms → 143 ms
-(~30%)** on 500 small entries, at the cost of a partial file if one fails mid-write.
+**Extraction pays for its guarantees.** Each file is created under a fresh staging name, written
+through a handle that never follows a link, and renamed into place after verification.
+`AtomicWrite::Disabled` skips the staging file and rename for archives you trust, at the cost of a
+partial file if one fails mid-write. The extraction path changed in 0.10.3 and has not been
+re-timed, so the old extraction row is omitted.
 
 ## Testing and verification
 
-CI runs on every push: the default build, `zstd`, `bzip2`, `deflate-zlib-rs`, `aes-crypto` and all
-four combined — plus clippy with `-D warnings`, `cargo fmt --check`, a docs build with warnings
-denied, a check that every README example compiles, the `kitchen_sink` example run end to end, a grep
-proving `src/` contains no `unsafe`, a default-dependency budget, one job per MSRV row, and a fuzz run.
+CI runs on every push: the default build, every optional feature, a combined row and `--all-features`,
+plus clippy with `-D warnings`, `cargo fmt --check`, a docs build with warnings denied, a check that
+every README example compiles, the `kitchen_sink` example run end to end, a grep proving `src/`
+contains no `unsafe`, a default-dependency budget, audits of both lockfiles, a fuzz build verified
+against the committed lockfile, one job per MSRV row, and time-boxed runs of both fuzz targets.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --all-features` | 251 passed, 0 failed, plus 7 doctests |
-| `cargo test` (default build) | 217 passed, 0 failed, plus 6 doctests |
+| `cargo test --all-features` | 292 passed, 0 failed, 3 ignored, plus 7 doctests |
+| `cargo test` (default build) | 247 passed, 0 failed, 1 ignored, plus 6 doctests |
 | Deterministic mutation suite | 5,500 corruptions, 0 panics |
 | `cargo clippy --all-targets --all-features -- -D warnings` | clean |
 | `cargo doc --all-features` with `-D warnings` | clean |
@@ -426,11 +430,14 @@ differs from Windows.
 - **The tar writer emits plain ustar**: names up to 255 bytes split across `prefix`/`name`, ASCII
   only. Longer or non-ASCII names are refused rather than mangled — that needs PAX, which is not
   emitted. No links, xattrs or sparse files.
-- **The 4 GiB write path is covered by fixtures**, not by an actual multi-gigabyte write.
+- **The default test suite does not persist a 4 GiB archive.** An opt-in streaming test sends 4 GiB
+  through a counting sink to exercise ZIP64 offsets, while the ordinary ZIP64 tests use declarations
+  and small fixtures.
 - **Extraction is slower than `zip`** while `AtomicWrite::Enabled` (the default) is in use; that is
   the rename plus the containment check buying crash-tidiness and escape prevention.
-- **AES entries are buffered in memory** while being authenticated, because plaintext is not released
-  before the HMAC verifies. `max_entry_size` still bounds the decompressed result.
+- **AES entries buffer their encrypted compressed payload** while it is authenticated, because
+  plaintext is not released before the HMAC verifies. `set_encrypted_input_limit` defaults to 1 GiB
+  and is also bounded by the active output allowance.
 
 ## Links and license
 

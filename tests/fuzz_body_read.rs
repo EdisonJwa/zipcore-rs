@@ -6,7 +6,7 @@ use zipcore::Archive;
 
 fn body(data: &[u8]) {
     // Parse. Most inputs fail here, which is the point: the parser must reject them cleanly.
-    let Ok(mut archive) = Archive::new(Cursor::new(data.to_vec())) else {
+    let Ok(mut archive) = Archive::new(Cursor::new(data)) else {
         return;
     };
 
@@ -14,13 +14,21 @@ fn body(data: &[u8]) {
     // hold nonsense that a getter must not choke on.
     for entry in archive.entries() {
         let _ = entry.name();
+        let _ = entry.name_raw();
         let _ = entry.uncompressed_size();
         let _ = entry.compressed_size();
         let _ = entry.crc32();
         let _ = entry.dos_timestamp();
         let _ = entry.unix_mtime();
         let _ = entry.method();
+        let _ = entry.compression();
+        let _ = entry.flags();
+        let _ = entry.external_attrs();
+        let _ = entry.version_made_by();
+        let _ = entry.comment();
         let _ = entry.is_encrypted();
+        let _ = entry.is_aes();
+        let _ = entry.has_data_descriptor();
         let _ = entry.is_dir();
         let _ = entry.is_symlink();
         let _ = entry.unix_mode();
@@ -44,7 +52,14 @@ fn body(data: &[u8]) {
 
 #[test]
 fn fuzz_body_compiles_and_runs() {
-    for seed in [b"".as_slice(), b"PK", b"PK", &[0u8; 64]] {
+    let empty_zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    for seed in [
+        b"".as_slice(),
+        b"PK\x05\x06",
+        b"PK\x03\x04",
+        empty_zip,
+        &[0u8; 64],
+    ] {
         body(seed);
     }
 }

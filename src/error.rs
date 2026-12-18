@@ -27,13 +27,16 @@ pub enum Error {
     /// A password was supplied but did not decrypt the entry.
     ///
     /// For traditional PKWARE encryption this is detected by the 12-byte header's check byte. For
-    /// AES it is detected by the password verifier or, if that collides, by the authentication code.
+    /// AES it is detected by the two-byte password verifier. If that verifier collides, the later
+    /// authentication failure is reported as [`Error::Malformed`], since a modified payload and a
+    /// wrong password cannot be distinguished there.
     WrongPassword,
     /// A compression method that this build does not implement.
     UnsupportedCompression { entry: String, method: u16 },
     /// This build can read the method but cannot write it.
     ///
-    /// Reachable once a decode-only codec lands; none is decode-only today.
+    /// Bzip2, LZMA, XZ, Deflate64 and PPMd are decode-only, so asking the writer for one of them
+    /// returns this rather than quietly falling back to Deflate.
     CompressionNotWritable { entry: String, method: u16 },
     /// The CRC-32 of the decompressed data does not match the central directory.
     CrcMismatch {

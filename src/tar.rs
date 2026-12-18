@@ -149,6 +149,7 @@ impl<W: Write> TarWriter<W> {
         Ok(TarEntry {
             tar: self,
             remaining: size,
+            closed: false,
             size,
             name: name.to_string(),
         })
@@ -211,7 +212,7 @@ impl<W: Write> TarWriter<W> {
         let mut remaining = count;
         let zeros = [0u8; BLOCK];
         while remaining > 0 {
-            let want = (remaining as usize).min(zeros.len());
+            let want = remaining.min(zeros.len() as u64) as usize;
             self.writer.write_all(&zeros[..want]).map_err(|error| {
                 let detail = format!("zero-filling a short tar entry failed: {error}");
                 self.failed = Some(detail.clone());
@@ -254,6 +255,7 @@ pub struct TarEntry<'a, W: Write> {
     tar: &'a mut TarWriter<W>,
     /// Bytes still to be written.
     remaining: u64,
+    closed: bool,
     /// The declared size, which is what the trailing padding is computed from.
     size: u64,
     name: String,
@@ -281,15 +283,29 @@ impl<W: Write> TarEntry<'_, W> {
     /// lands on a block boundary and the stream stays parseable — the data is wrong, but the
     /// container is not.
     pub fn finish(mut self) -> Result<()> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if let Some(detail) = &self.tar.failed {
+            return Err(Error::WriterFailed {
+                detail: detail.clone(),
+            });
+        }
         let padding = self.padding();
         if self.remaining != 0 {
             let name = self.name.clone();
             let outstanding = self.remaining;
             self.remaining = 0;
             // Fill the declared payload, then the tail padding: one continuous zero run.
-            let fill = outstanding
-                .checked_add(padding as u64)
-                .ok_or_else(|| Error::malformed("tar entry padding overflow"))?;
+            let fill = outstanding.checked_add(padding as u64).ok_or_else(|| {
+                self.tar.failed = Some("tar entry padding overflow".into());
+                Error::malformed("tar entry padding overflow")
+            })?;
             self.tar.write_zeros(fill)?;
             if self.tar.short_entry.is_none() {
                 self.tar.short_entry = Some(name.clone());
@@ -313,34 +329,35 @@ impl<W: Write> TarEntry<'_, W> {
 
 impl<W: Write> Write for TarEntry<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(detail) = &self.tar.failed {
+            return Err(std::io::Error::other(detail.clone()));
+        }
         if self.remaining == 0 {
             return Ok(0);
         }
         let want = (buf.len() as u64).min(self.remaining) as usize;
-        self.tar.writer.write_all(&buf[..want])?;
+        self.tar
+            .writer
+            .write_all(&buf[..want])
+            .inspect_err(|err| self.tar.failed = Some(err.to_string()))?;
         self.remaining -= want as u64;
         Ok(want)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.tar.writer.flush()
+        if let Some(detail) = &self.tar.failed {
+            return Err(std::io::Error::other(detail.clone()));
+        }
+        self.tar
+            .writer
+            .flush()
+            .inspect_err(|err| self.tar.failed = Some(err.to_string()))
     }
 }
 
 impl<W: Write> Drop for TarEntry<'_, W> {
     fn drop(&mut self) {
-        if self.remaining > 0 {
-            // Pad the *declared* payload, not just the tail: writing only `padding` bytes would
-            // leave the next header off a block boundary and desynchronise every later entry.
-            let padding = self.padding();
-            let outstanding = self.remaining;
-            let fill = outstanding.saturating_add(padding as u64);
-            let _ = self.tar.write_zeros(fill);
-            self.remaining = 0;
-            if self.tar.short_entry.is_none() {
-                self.tar.short_entry = Some(self.name.clone());
-            }
-        }
+        let _ = self.close();
     }
 }
 

@@ -54,7 +54,9 @@ impl MultiVolumeReader {
             let file = File::open(&path).map_err(Error::Io)?;
             let length = file.metadata().map_err(Error::Io)?.len();
             starts.push(total);
-            total += length;
+            total = total
+                .checked_add(length)
+                .ok_or_else(|| Error::malformed("combined volume size overflow"))?;
             lengths.push(length);
             parts.push(Part { path, file });
         }
@@ -94,12 +96,14 @@ impl MultiVolumeReader {
 
     /// Which volume holds `position`.
     fn index_for(&self, position: u64) -> usize {
-        match self.starts.binary_search(&position) {
-            Ok(index) => index,
-            // `starts[0]` is always 0 and `position` is past the end only when the caller has
-            // already been short-circuited, so the subtraction cannot underflow.
-            Err(index) => index - 1,
-        }
+        // Choose the last part whose start is at most `position`. An empty part shares its start
+        // with the next volume. `binary_search` may return either duplicate, so taking the last
+        // ensures reads move on to the first non-empty volume instead of stalling on a zero-byte
+        // prefix. Callers only pass positions below `total`, so index zero exists and the selected
+        // part has bytes remaining.
+        self.starts
+            .partition_point(|&start| start <= position)
+            .saturating_sub(1)
     }
 }
 
@@ -125,8 +129,8 @@ impl Read for MultiVolumeReader {
         while filled < buf.len() && self.position < self.total {
             let index = self.index_for(self.position);
             let offset = self.position - self.starts[index];
-            let available = (self.lengths[index] - offset) as usize;
-            let want = (buf.len() - filled).min(available);
+            let available = self.lengths[index] - offset;
+            let want = ((buf.len() - filled) as u64).min(available) as usize;
 
             self.parts[index].file.seek(SeekFrom::Start(offset))?;
             let read = self.parts[index]
@@ -158,7 +162,8 @@ impl Seek for MultiVolumeReader {
             ));
         }
         // Seeking past the end is allowed, as it is for a file; reads there return 0.
-        self.position = target as u64;
+        self.position = u64::try_from(target)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek past u64 range"))?;
         Ok(self.position)
     }
 }
@@ -193,6 +198,22 @@ mod tests {
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, data);
 
+        for path in parts {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn zero_length_volumes_do_not_stall_the_combined_stream() {
+        let parts = vec![
+            temp_part("empty", 0, b""),
+            temp_part("empty", 1, b""),
+            temp_part("empty", 2, b"payload"),
+        ];
+        let mut reader = MultiVolumeReader::open(&parts).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"payload");
         for path in parts {
             let _ = std::fs::remove_file(path);
         }

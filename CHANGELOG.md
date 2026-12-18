@@ -6,6 +6,85 @@ All notable changes to this project are documented here. The format follows
 
 Because this crate is pre-1.0, the minor version is where breaking changes land.
 
+## [0.10.3] - 2026-12-18
+
+### Changed — dependencies and project metadata
+
+- **Included the PR #9 dependency refresh.** The routine update moved `aes`, `crc32fast`, `flate2`,
+  `getrandom`, `ppmd-rust`, `zeroize` and `zstd` forward, along with the `zstd-safe`, `zstd-sys` and
+  `r-efi` updates that carry the Zstandard security fixes.
+- **Applied the follow-up dependency patch.** `ctutils` moved to 0.4.9, the direct `ctutils` floor
+  is now declared in `Cargo.toml`, both Zstandard requirements rose to 0.14.5, and `fuzz/Cargo.lock`
+  was refreshed for 0.10.3 and the current dependency graph.
+- **Added `cap-primitives` 4.0.3 and unconditional `zeroize` 1.9.2.** The default build now has five
+  direct dependencies and 18 external packages in total. README, `SECURITY.md`, CONTRIBUTING and the
+  CI budget were updated to that measured figure.
+- **Moved streaming LZMA/XZ decoding to `lzma-rust2`.** The decoder applies memory and output limits
+  while reading instead of materialising an entire member, and encrypted optional-codec entries now
+  use the same bounded decoder path as unencrypted entries. Its XZ feature pulls `sha2 0.11`,
+  measured at Rust 1.88, so the `lzma` feature's documented floor moved accordingly.
+- **Expanded CI.** Every feature and `--all-features` run under `--locked`, both lockfiles are
+  audited, the fuzz manifest is checked with `--locked`, and both fuzz targets run for a timed
+  smoke pass.
+
+### Fixed — extraction and resource bounds
+
+- **Extraction now walks from open directory handles.** Each component is opened relative to its
+  parent and without following links, so a pre-existing symlink or Windows junction inside the
+  destination cannot redirect output. Recorded Unix permissions are applied to the open file
+  handle, staging files are created exclusively, and `Overwrite::Skip` can no longer replace a
+  target that appears during the existence-check race.
+- **Zero-byte entries fit at a spent aggregate budget.** `BudgetedSink` accepts empty writes before
+  checking the remaining byte allowance, so an exactly exhausted `max_total_bytes` still permits a
+  zero-length member.
+- **Buffered reads no longer allocate from a forged 64-bit size.** `read_entry` grows its result in
+  fixed chunks with `try_reserve` and a zeroising staging buffer. Encrypted input also grows with
+  `try_reserve`, obeys `set_encrypted_input_limit`, and is bounded by the active output allowance
+  plus limited compression overhead.
+- **Malformed sizes and surplus output fail cleanly.** Stored data must match both compressed and
+  declared lengths, DEFLATE and external decoders must reach a real end, and a one-byte private
+  probe rejects output beyond the declaration before releasing it.
+- **Zero-length split volumes no longer stall reads.** Volume selection chooses the last part that
+  starts at the current offset, skipping empty prefixes. TAR padding and multi-volume reads clamp
+  in `u64` before narrowing.
+
+### Fixed — format, writer and cryptographic correctness
+
+- **Streaming ZIP64 offsets work past 4 GiB.** `ZipStreamWriter` now records a ZIP64 offset field
+  for late members instead of truncating it to 32 bits. Streaming also preserves entry comments,
+  exact Unix timestamps, directory attributes and Unix modes.
+- **Rewrapping encrypted entries stays readable.** Traditional ZipCrypto entries with flag bit 3
+  retain their descriptor and time-based password check. AES copies keep the `0x9901` extra field,
+  AE-2 writes a zero CRC in both headers, and Stored AES entries select the real encoder instead
+  of failing with method 0.
+- **Appending preserves the existing archive.** Prefixed entries keep their absolute offsets,
+  unchanged local headers keep their descriptor flag, the original archive comment and arbitrary
+  raw bytes survive, and shorter rebuilt directories no longer leave a stale tail.
+- **Write failures can no longer become successful finalization.** `ZipStreamWriter`,
+  `add_preserved` and `TarWriter` latch the first failure, including errors raised while dropping
+  an entry handle. A fully written TAR entry still pads when dropped implicitly.
+- **Decoders cover every enabled encryption combination.** Previously, encrypted LZMA, XZ,
+  Deflate64 and PPMd entries were rejected even when their feature was enabled. All optional
+  decoders now run through the same bounded source abstraction, with real encrypted fixtures for
+  methods 9, 12, 14, 93, 95 and 98.
+- **Secret handling tightened.** `ReadOptions` and `WriteOptions` redact passwords from `Debug`,
+  implement `Zeroize`, and are zeroised while owned by archives and writers. ZipCrypto keys,
+  buffered encrypted payloads and temporary plaintext are scrubbed. AES encryption now occurs in
+  the final output buffer, avoiding a second ciphertext copy. AES uses `ctutils` constant-time
+  verifier comparison and truncated-HMAC verification, and key ownership shares the `aes` crate's
+  zeroize feature.
+
+### Tests and documentation
+
+- Added the 0.10.3 regression suite for archive append, stream metadata, encryption and ZipCrypto
+  descriptor interop, AE-2 headers, encrypted input limits, TAR closure, invalid declared sizes,
+  exact aggregate budgets, symlink containment and both overwrite modes.
+- Replaced the probabilistic ZipCrypto collision loop with a deterministic 256-value check. The
+  fuzz body mirrors now exercise metadata getters, full round trips, comments, timestamps and
+  archive comments, and fail loudly on read errors.
+- Corrected the crate overview, codec feature hints, dependency counts, compiler floors and
+  extraction guarantees across README, `SECURITY.md`, CONTRIBUTING and the issue template.
+
 ## [0.10.2] - 2026-10-21
 
 ### Fixed — the ZipCrypto collision test was itself wrong

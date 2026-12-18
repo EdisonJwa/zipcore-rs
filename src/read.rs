@@ -16,11 +16,14 @@ const OUT_BUF_SIZE: usize = 64 * 1024;
 /// kept as history when the output buffer is recycled.
 const HISTORY_SIZE: usize = 32 * 1024;
 
-/// A view of the archive reader limited to one entry's compressed payload.
+/// A view of one entry's payload, limited to a known length.
 ///
 /// Handed to a codec from another crate, which owns it while it decompresses. This is what makes
 /// such a codec usable at all: a zstd or bzip2 decoder wants to own its input, and giving it a
-/// bounded borrow of the archive means no payload ever has to be buffered whole.
+/// bounded view of the archive means no payload ever has to be buffered whole.
+///
+/// It owns whatever it wraps, so the same wrapper serves a borrow of the archive (unencrypted
+/// members) and the decrypted payload (encrypted ones).
 #[cfg(any(
     feature = "zstd",
     feature = "bzip2",
@@ -28,8 +31,8 @@ const HISTORY_SIZE: usize = 32 * 1024;
     feature = "lzma",
     feature = "ppmd"
 ))]
-struct Bounded<'a, R: Read + Seek> {
-    reader: &'a mut R,
+struct Bounded<R: Read> {
+    reader: R,
     remaining: u64,
 }
 
@@ -40,8 +43,8 @@ struct Bounded<'a, R: Read + Seek> {
     feature = "lzma",
     feature = "ppmd"
 ))]
-impl<'a, R: Read + Seek> Bounded<'a, R> {
-    fn new(reader: &'a mut R, remaining: u64) -> Self {
+impl<R: Read> Bounded<R> {
+    fn new(reader: R, remaining: u64) -> Self {
         Self { reader, remaining }
     }
 }
@@ -53,7 +56,7 @@ impl<'a, R: Read + Seek> Bounded<'a, R> {
     feature = "lzma",
     feature = "ppmd"
 ))]
-impl<R: Read + Seek> Read for Bounded<'_, R> {
+impl<R: Read> Read for Bounded<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.remaining == 0 {
             return Ok(0);
@@ -65,57 +68,56 @@ impl<R: Read + Seek> Read for Bounded<'_, R> {
     }
 }
 
-/// What the caller is still permitted to receive.
+/// The decrypted payload of an encrypted member, held as a self-scrubbing buffer.
 ///
-/// Handed to the innermost loops so they can enforce the size limit and the declared size without
-/// reaching back into the entry — which would tangle the borrows, since the loops already hold the
-/// archive reader mutably.
-struct Budget<'e> {
-    entry: &'e str,
-    produced: u64,
-    /// Bytes still permitted by `ReadOptions::max_entry_size`.
-    allowance: u64,
-    /// The configured limit, for the error message.
-    limit: u64,
-    /// The declared uncompressed size, when the header states one.
-    cap: Option<u64>,
+/// `io::Cursor` cannot sit over `zeroize::Zeroizing<Vec<u8>>` because it requires `AsRef<[u8]>`,
+/// and copying the plaintext into a plain `Vec` to get one would leave an unscrubbed copy behind.
+/// This wires the two together, so the plaintext is wiped when the decoder holding it is dropped.
+struct PlaintextCursor {
+    plain: zeroize::Zeroizing<Vec<u8>>,
+    pos: u64,
 }
 
-impl Budget<'_> {
-    /// How much of the declared size is still undelivered.
-    fn cap_remaining(&self) -> u64 {
-        self.cap
-            .map_or(u64::MAX, |cap| cap.saturating_sub(self.produced))
+impl PlaintextCursor {
+    fn new(plain: zeroize::Zeroizing<Vec<u8>>) -> Self {
+        Self { plain, pos: 0 }
     }
 
-    fn limit_error(&self) -> Error {
-        Error::SizeLimitExceeded {
-            entry: self.entry.to_string(),
-            limit: self.limit,
+    /// Current position, clamped to the buffer for indexing.
+    fn at(&self) -> usize {
+        usize::try_from(self.pos)
+            .unwrap_or(usize::MAX)
+            .min(self.plain.len())
+    }
+}
+
+impl Read for PlaintextCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let start = self.at();
+        let n = buf.len().min(self.plain.len() - start);
+        buf[..n].copy_from_slice(&self.plain[start..start + n]);
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for PlaintextCursor {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let len = self.plain.len() as i128;
+        let target = match from {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(offset) => len + i128::from(offset),
+            SeekFrom::Current(offset) => i128::from(self.pos) + i128::from(offset),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before the start of the decrypted payload",
+            ));
         }
-    }
-}
-
-/// Build a budget from field borrows.
-///
-/// Deliberately a free function taking the fields it needs rather than a method on `ZipFile`:
-/// a `&self` method would borrow the whole struct and collide with the `&mut` borrow of the
-/// input state that the caller is about to take.
-fn budget_for<'e>(
-    entry: &'e str,
-    options: &ReadOptions,
-    produced: u64,
-    declared: u64,
-) -> Budget<'e> {
-    Budget {
-        entry,
-        produced,
-        allowance: match options.max_entry_size {
-            Some(limit) => limit.saturating_sub(produced),
-            None => u64::MAX,
-        },
-        limit: options.max_entry_size.unwrap_or(0),
-        cap: if declared > 0 { Some(declared) } else { None },
+        // Past the end is allowed, as `io::Cursor` allows it: the next read simply returns zero.
+        self.pos = u64::try_from(target).unwrap_or(u64::MAX);
+        Ok(self.pos)
     }
 }
 
@@ -123,8 +125,8 @@ fn budget_for<'e>(
 ///
 /// Everything is read through this rather than handing the archive to a codec, so a DEFLATE entry
 /// costs a fixed amount of memory no matter what the headers claim.
-struct DeflateInput<'a, R: Read + Seek> {
-    reader: &'a mut R,
+struct DeflateInput<R: Read + Seek> {
+    reader: R,
     data_start: u64,
     compressed: u64,
     consumed: u64,
@@ -140,10 +142,12 @@ struct DeflateInput<'a, R: Read + Seek> {
     /// How much of the decoded output has already been handed to the caller.
     out_served: usize,
     stream_end: bool,
+    /// Scrub both buffers on drop when the source is decrypted plaintext.
+    scrub: bool,
 }
 
-impl<'a, R: Read + Seek> DeflateInput<'a, R> {
-    fn new(reader: &'a mut R, data_start: u64, compressed: u64) -> Self {
+impl<R: Read + Seek> DeflateInput<R> {
+    fn new(reader: R, data_start: u64, compressed: u64, scrub: bool) -> Self {
         Self {
             reader,
             data_start,
@@ -158,28 +162,11 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
             out_write: 0,
             out_served: 0,
             stream_end: false,
+            scrub,
         }
     }
 
-    /// Hand already-decoded bytes to the caller, enforcing the declared size and the limit.
-    fn serve_pending(&mut self, buf: &mut [u8], budget: &Budget<'_>) -> Result<usize> {
-        let pending = self.out_write - self.out_served;
-        if budget.allowance == 0 && pending > 0 {
-            return Err(budget.limit_error());
-        }
-        let n = (buf.len() as u64)
-            .min(pending as u64)
-            .min(budget.allowance)
-            .min(budget.cap_remaining()) as usize;
-        if n == 0 {
-            return Ok(0);
-        }
-        buf[..n].copy_from_slice(&self.out_buf[self.out_served..self.out_served + n]);
-        self.out_served += n;
-        Ok(n)
-    }
-
-    fn read(&mut self, buf: &mut [u8], budget: &Budget<'_>) -> Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         // No compressed payload at all: there is nothing to inflate. Some writers store empty
         // members this way instead of emitting an empty DEFLATE stream.
         if self.compressed == 0 {
@@ -190,7 +177,10 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
         loop {
             // 1. Anything decoded but not yet handed out takes priority.
             if self.out_served < self.out_write {
-                return self.serve_pending(buf, budget);
+                let n = buf.len().min(self.out_write - self.out_served);
+                buf[..n].copy_from_slice(&self.out_buf[self.out_served..self.out_served + n]);
+                self.out_served += n;
+                return Ok(n);
             }
 
             if self.stream_end {
@@ -205,11 +195,6 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
                     .copy_within(self.out_write - keep..self.out_write, 0);
                 self.out_write = keep;
                 self.out_served = keep;
-            }
-
-            if budget.cap_remaining() == 0 {
-                // Every declared byte has been delivered.
-                return Ok(0);
             }
 
             // 3. Refill the compressed input while any remains.
@@ -245,7 +230,7 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
                 core_decompress(
                     &mut self.state,
                     in_slice,
-                    &mut self.out_buf,
+                    &mut self.out_buf[..],
                     out_write,
                     flags,
                 )
@@ -254,14 +239,21 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
             self.out_write += out_consumed;
 
             match status {
-                TINFLStatus::Done => self.stream_end = true,
+                TINFLStatus::Done => {
+                    if self.in_pos != self.in_len || self.consumed != self.compressed {
+                        return Err(Error::Compression {
+                            detail: "trailing bytes after DEFLATE stream".into(),
+                        });
+                    }
+                    self.stream_end = true;
+                }
                 // The output buffer filled up. It is served on the next iteration.
                 TINFLStatus::HasMoreOutput => {}
                 TINFLStatus::NeedsMoreInput => {
                     if self.in_eof {
-                        // Input exhausted, decoder wants more: truncated. Size and CRC
-                        // verification report the mismatch.
-                        return Ok(0);
+                        return Err(Error::Compression {
+                            detail: "truncated DEFLATE stream".into(),
+                        });
                     }
                 }
                 other => {
@@ -279,7 +271,9 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
             }
             if self.in_pos >= self.in_len {
                 if self.in_eof {
-                    return Ok(0);
+                    return Err(Error::Compression {
+                        detail: "missing DEFLATE end marker".into(),
+                    });
                 }
                 continue; // fetch the next input chunk
             }
@@ -292,13 +286,22 @@ impl<'a, R: Read + Seek> DeflateInput<'a, R> {
     }
 }
 
+impl<R: Read + Seek> Drop for DeflateInput<R> {
+    fn drop(&mut self) {
+        if self.scrub {
+            zeroize::Zeroize::zeroize(&mut self.in_buf);
+            zeroize::Zeroize::zeroize(&mut self.out_buf);
+        }
+    }
+}
+
 /// Where an entry's decompressed bytes come from.
 enum Input<'a, R: Read + Seek> {
     /// Copied straight out of the archive.
     Stored {
         reader: &'a mut R,
         data_start: u64,
-        /// Payload length, already clamped by the declared size.
+        /// Full Stored payload length, checked independently from the declared output size.
         payload: u64,
         read: u64,
         /// Where the reader is known to be positioned, so a sequential read needs one seek per
@@ -306,54 +309,41 @@ enum Input<'a, R: Read + Seek> {
         reader_pos: Option<u64>,
     },
     /// Inflated incrementally with our own buffers.
-    Deflate(DeflateInput<'a, R>),
+    Deflate(DeflateInput<&'a mut R>),
+    DecryptedDeflate(DeflateInput<PlaintextCursor>),
     /// A codec from another crate that owns a bounded view of the archive.
     Codec(Box<dyn Read + 'a>),
-    /// Fully decoded plaintext for an encrypted entry.
-    ///
-    /// Encryption forces this shape: WinZip AES authenticates the entire payload with HMAC before
-    /// any of it may be trusted, so the bytes have to be materialised before the first one is
-    /// handed out. The size ceiling still applies, and decompression uses the bounded miniz
-    /// entry points.
-    Plain { data: Vec<u8>, pos: usize },
 }
 
-/// Read, decrypt, authenticate and decompress an encrypted entry into memory.
-///
-/// The whole payload has to be materialised because WinZip AES authenticates it with HMAC before
-/// any plaintext may be trusted; releasing bytes progressively would mean handing out data that
-/// could still turn out to be forged. Both schemes are also cheap enough that a second streaming
-/// path would be more risk than it is worth.
-fn decrypt_entry<R: Read + Seek>(
+/// Buffer compressed input for authentication, then use the same bounded
+/// output path as unencrypted members. Never allocate from an unchecked size.
+fn decrypt_entry<'a, R: Read + Seek>(
     reader: &mut R,
     entry: &Entry,
     data_start: u64,
-    options: &ReadOptions,
-) -> Result<Vec<u8>> {
-    let password = match &options.password {
-        Some(password) => password,
-        None => {
-            return Err(Error::Encrypted {
-                entry: entry.name.clone(),
-            })
-        }
-    };
-
-    // A declared-size ceiling is applied before allocating anything.
-    let ceiling = options.max_entry_size;
-
-    reader
-        .seek(SeekFrom::Start(data_start))
-        .map_err(Error::Io)?;
-
-    // The encrypted payload is the entry's compressed size; it cannot exceed the archive itself,
-    // and `compressed_size` was validated against the file length when the directory was parsed.
-    // The size was validated against the file length when the directory was parsed, and `read_exact`
-    // fails cleanly if the archive is truncated under us.
-    let mut sealed = vec![0u8; entry.compressed_size as usize];
-    reader.read_exact(&mut sealed).map_err(Error::Io)?;
-
+    password: &[u8],
+    input_limit: u64,
+) -> Result<Input<'a, R>> {
     let scheme = encryption_scheme(entry)?;
+    if entry.compressed_size > input_limit {
+        return Err(Error::LimitExceeded {
+            detail: format!("encrypted input exceeds the {input_limit}-byte buffer limit"),
+        });
+    }
+    reader.seek(SeekFrom::Start(data_start))?;
+    let size = usize::try_from(entry.compressed_size)
+        .map_err(|_| Error::malformed("encrypted member too large for this platform"))?;
+    let mut sealed = Vec::new();
+    // Grow only as data arrives, so a short underlying source costs one chunk.
+    while sealed.len() < size {
+        let start = sealed.len();
+        let n = (size - start).min(IN_BUF_SIZE);
+        sealed.try_reserve(n).map_err(|_| Error::LimitExceeded {
+            detail: "cannot allocate encrypted input buffer".into(),
+        })?;
+        sealed.resize(start + n, 0);
+        reader.read_exact(&mut sealed[start..])?;
+    }
     #[allow(unreachable_patterns)]
     let plain = match scheme {
         crate::crypto::Scheme::ZipCrypto => {
@@ -368,65 +358,32 @@ fn decrypt_entry<R: Read + Seek>(
                     "encrypted entry is shorter than its header",
                 ));
             }
-            crate::crypto::zipcrypto::decrypt(password, check, &sealed)?
+            crate::crypto::zipcrypto::decrypt_owned(password, check, sealed)?
         }
         #[cfg(feature = "aes-crypto")]
         crate::crypto::Scheme::Aes(strength) => {
-            crate::crypto::aes::decrypt(password, strength, &sealed)?
+            crate::crypto::aes::decrypt_owned(password, strength, sealed)?
         }
         // Without the feature the entry is reported as needing it.
         #[allow(unreachable_patterns)]
         _ => unreachable!("AES without the feature is rejected by encryption_scheme"),
     };
 
-    // Now decompress the plaintext according to the real method.
+    // Now decompress the plaintext according to the real method. The cursor owns the
+    // self-scrubbing buffer, so whatever decoder is built here wipes the plaintext when dropped.
     let method = entry
         .aes
         .map(|info| info.actual_method)
         .unwrap_or_else(|| entry.method());
-    let out = match Compression::from_method(method) {
-        Compression::Stored => plain,
-        Compression::Deflate => {
-            let limit = ceiling.unwrap_or(u64::MAX);
-            if plain.len() as u64 > limit.saturating_mul(1032) {
-                // A DEFLATE stream cannot expand by more than ~1032x.
-                return Err(Error::SizeLimitExceeded {
-                    entry: entry.name.clone(),
-                    limit,
-                });
-            }
-            miniz_oxide::inflate::decompress_to_vec(&plain).map_err(|_| {
-                Error::malformed("encrypted entry's payload is not a valid DEFLATE stream")
-            })?
-        }
-        #[cfg(feature = "zstd")]
-        Compression::Zstd => zstd::stream::decode_all(plain.as_slice()).map_err(Error::Io)?,
-        #[cfg(feature = "bzip2")]
-        Compression::Bzip2 => {
-            let mut out = Vec::new();
-            bzip2::read::BzDecoder::new(plain.as_slice())
-                .read_to_end(&mut out)
-                .map_err(Error::Io)?;
-            out
-        }
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(Error::UnsupportedCompression {
-                entry: entry.name.clone(),
-                method: other.method_id(),
-            })
-        }
-    };
-
-    if let Some(limit) = ceiling {
-        if out.len() as u64 > limit {
-            return Err(Error::SizeLimitExceeded {
-                entry: entry.name.clone(),
-                limit,
-            });
-        }
+    let len = plain.len() as u64;
+    let cursor = PlaintextCursor::new(zeroize::Zeroizing::new(plain));
+    match Compression::from_method(method) {
+        Compression::Stored => Ok(Input::Codec(Box::new(cursor))),
+        Compression::Deflate => Ok(Input::DecryptedDeflate(DeflateInput::new(
+            cursor, 0, len, true,
+        ))),
+        other => Ok(Input::Codec(build_codec_from(cursor, len, entry, other)?)),
     }
-    Ok(out)
 }
 
 /// Which encryption scheme an entry uses, or an error explaining what is missing.
@@ -454,20 +411,20 @@ fn encryption_scheme(entry: &Entry) -> Result<crate::crypto::Scheme> {
 }
 
 /// Build the decoder for a method handled by an external codec.
+///
+/// The source already starts at the member payload and is bounded to the remaining bytes,
+/// either by the archive seek performed by the caller or by the decrypted payload itself.
 #[allow(unused_variables)]
-fn build_codec<'a, R: Read + Seek>(
-    reader: &'a mut R,
+fn build_codec_from<'a, R: Read + 'a>(
+    source: R,
+    remaining: u64,
     entry: &Entry,
-    data_start: u64,
     compression: Compression,
 ) -> Result<Box<dyn Read + 'a>> {
     match compression {
         #[cfg(feature = "zstd")]
         Compression::Zstd => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
+            let bounded = Bounded::new(source, remaining);
             let decoder = zstd::stream::read::Decoder::new(bounded).map_err(Error::Io)?;
             // Each ZIP member is exactly one zstd frame, so stopping at the frame boundary keeps
             // the decoder from reading bytes that belong to the next entry.
@@ -475,19 +432,13 @@ fn build_codec<'a, R: Read + Seek>(
         }
         #[cfg(feature = "deflate64")]
         Compression::Deflate64 => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
+            let bounded = Bounded::new(source, remaining);
             // Deflate64 is a Deflate variant with a 64 KiB window; a plain Read adapter.
             Ok(Box::new(deflate64::Deflate64Decoder::new(bounded)))
         }
         #[cfg(feature = "lzma")]
         Compression::Lzma => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
+            let bounded = Bounded::new(source, remaining);
             let mut input = std::io::BufReader::new(bounded);
             // ZIP's method 14 is not a `.lzma` file: APPNOTE 5.3.3 puts a 2-byte version, a
             // 2-byte properties length, then the 5-byte LZMA properties (lc/lp/pb packed, and a
@@ -502,67 +453,35 @@ fn build_codec<'a, R: Read + Seek>(
             }
             let mut props = [0u8; 5];
             input.read_exact(&mut props).map_err(Error::Io)?;
-            let packed = props[0];
-            let (lc, lp, pb) = (packed % 9, (packed / 9) % 5, packed / 45);
             let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
-            let properties = lzma_rs::decompress::raw::LzmaProperties {
-                lc: lc.into(),
-                lp: lp.into(),
-                pb: pb.into(),
-            };
-            // The declared size lets the decoder stop exactly at the end, which matters inside a
-            // container where the stream has no end marker of its own.
-            // The dictionary size is declared *inside* the stream, so it is attacker-controlled.
-            // Anything beyond a sane ceiling is rejected rather than handed to the decoder, so a
-            // 20-byte entry cannot ask for a multi-gigabyte allocation.
-            const MAX_LZMA_DICTIONARY: u32 = 256 * 1024 * 1024;
-            if dict_size > MAX_LZMA_DICTIONARY {
-                return Err(Error::malformed(format!(
-                    "LZMA entry declares a {dict_size}-byte dictionary, above the \
-                     {MAX_LZMA_DICTIONARY}-byte limit"
-                )));
+            if dict_size > 256 * 1024 * 1024 {
+                return Err(Error::malformed(
+                    "LZMA dictionary exceeds the 256 MiB limit",
+                ));
             }
-            let params = lzma_rs::decompress::raw::LzmaParams::new(
-                properties,
-                dict_size,
-                Some(entry.uncompressed_size),
-            );
-            // The memlimit is a second, independent backstop: even if the dictionary check above
-            // were bypassed, the decoder refuses to allocate more than this.
-            let decoder = lzma_rs::decompress::raw::LzmaDecoder::new(
-                params,
-                Some(MAX_LZMA_DICTIONARY as usize),
-            )
-            .map_err(|error| Error::malformed(format!("LZMA decoder: {error:?}")))?;
-            // Collect into a buffer: lzma-rs drives its own output loop rather than exposing a
-            // Read, and the entry size is already bounded by the caller's limit.
-            let mut out = Vec::new();
-            let mut decoder = decoder;
-            decoder.decompress(&mut input, &mut out).map_err(|error| {
-                Error::malformed(format!("LZMA entry did not decode: {error:?}"))
-            })?;
-            Ok(Box::new(std::io::Cursor::new(out)))
+            // ZIP bit 1 tells us whether the stream includes an end marker.
+            let length = if entry.flags() & 2 != 0 {
+                u64::MAX
+            } else {
+                entry.uncompressed_size
+            };
+            let decoder =
+                lzma_rust2::LzmaReader::new_with_props(input, length, props[0], dict_size, None)
+                    .map_err(|error| Error::malformed(format!("LZMA decoder: {error}")))?;
+            Ok(Box::new(decoder))
         }
         #[cfg(feature = "lzma")]
         Compression::Xz => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
-            let mut input = std::io::BufReader::new(bounded);
-            // Method 95 is XZ. It is not a method ZIP archives in the wild actually use, but the
-            // id exists and decoding it costs one caller, so it is here rather than a "no".
-            let mut out = Vec::new();
-            lzma_rs::xz_decompress(&mut input, &mut out)
-                .map_err(|error| Error::malformed(format!("XZ entry did not decode: {error:?}")))?;
-            Ok(Box::new(std::io::Cursor::new(out)))
+            let bounded = Bounded::new(source, remaining);
+            Ok(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                std::io::BufReader::new(bounded),
+                true,
+                256 * 1024,
+            )))
         }
         #[cfg(feature = "ppmd")]
         Compression::Ppmd => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
+            let bounded = Bounded::new(source, remaining);
             let mut input = std::io::BufReader::new(bounded);
             // One 16-bit little-endian field: order-1 (4 bits), memory in MiB - 1 (8 bits),
             // restoration method (4 bits). There is no size field.
@@ -583,10 +502,7 @@ fn build_codec<'a, R: Read + Seek>(
         }
         #[cfg(feature = "bzip2")]
         Compression::Bzip2 => {
-            reader
-                .seek(SeekFrom::Start(data_start))
-                .map_err(Error::Io)?;
-            let bounded = Bounded::new(reader, entry.compressed_size);
+            let bounded = Bounded::new(source, remaining);
             // A bzip2 member is a complete stream, so it ends where the stream says it does.
             Ok(Box::new(bzip2::read::BzDecoder::new(bounded)))
         }
@@ -614,6 +530,8 @@ pub struct ZipFile<'a, R: Read + Seek> {
     /// cause is kept here, and every later read repeats the failure instead of being downgraded to
     /// a clean end of stream.
     terminal_error: Option<Error>,
+    // Taking the structured error must never clear the failure latch.
+    failure: Option<String>,
 }
 
 impl<R: Read + Seek> std::fmt::Debug for ZipFile<'_, R> {
@@ -634,46 +552,41 @@ impl<'a, R: Read + Seek> ZipFile<'a, R> {
         entry: Entry,
         data_start: u64,
         options: ReadOptions,
+        password: Option<&[u8]>,
+        encrypted_input_limit: u64,
     ) -> Result<Self> {
-        // An encrypted entry is fully decrypted (and, for AES, authenticated) before anything is
-        // handed out, so it bypasses the streaming paths entirely.
-        if entry.is_encrypted() {
-            let data = decrypt_entry(reader, &entry, data_start, &options)?;
-            return Ok(ZipFile {
-                entry,
-                options,
-                input: Input::Plain { data, pos: 0 },
-                produced: 0,
-                crc: crc32fast::Hasher::new(),
-                finished: false,
-                terminal_error: None,
-            });
-        }
-
-        let compression = entry.compression();
-        let input = match compression {
-            Compression::Stored => {
-                // Clamping by the declared size as well means a header that disagrees with itself
-                // cannot make us hand out more bytes than it claims.
-                let cap = if entry.uncompressed_size > 0 {
-                    entry.uncompressed_size
-                } else {
-                    u64::MAX
-                };
-                Input::Stored {
+        let input = if entry.is_encrypted() {
+            let password = password.ok_or_else(|| Error::Encrypted {
+                entry: entry.name.clone(),
+            })?;
+            decrypt_entry(reader, &entry, data_start, password, encrypted_input_limit)?
+        } else {
+            match entry.compression() {
+                Compression::Stored => Input::Stored {
                     reader,
                     data_start,
-                    payload: entry.compressed_size.min(cap),
+                    payload: entry.compressed_size,
                     read: 0,
                     reader_pos: None,
+                },
+                Compression::Deflate => Input::Deflate(DeflateInput::new(
+                    reader,
+                    data_start,
+                    entry.compressed_size,
+                    false,
+                )),
+                // `Archive` rejects every method this build cannot handle before we get here, so a
+                // failure is a bug rather than a caller error — but it is still reported, not panicked.
+                other => {
+                    reader.seek(SeekFrom::Start(data_start))?;
+                    Input::Codec(build_codec_from(
+                        reader,
+                        entry.compressed_size,
+                        &entry,
+                        other,
+                    )?)
                 }
             }
-            Compression::Deflate => {
-                Input::Deflate(DeflateInput::new(reader, data_start, entry.compressed_size))
-            }
-            // `Archive` rejects every method this build cannot handle before we get here, so a
-            // failure is a bug rather than a caller error — but it is still reported, not panicked.
-            other => Input::Codec(build_codec(reader, &entry, data_start, other)?),
         };
 
         Ok(ZipFile {
@@ -684,6 +597,7 @@ impl<'a, R: Read + Seek> ZipFile<'a, R> {
             crc: crc32fast::Hasher::new(),
             finished: false,
             terminal_error: None,
+            failure: None,
         })
     }
 
@@ -700,15 +614,16 @@ impl<'a, R: Read + Seek> ZipFile<'a, R> {
     /// Record a terminal failure and express it as the `io::Error` that `Read` permits.
     fn fail(&mut self, error: Error) -> io::Error {
         let message = error.to_string();
+        self.failure = Some(message.clone());
         self.terminal_error = Some(error);
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
     /// Re-raise the latched failure, so a failed entry stays failed.
     fn latched(&self) -> Option<io::Error> {
-        self.terminal_error
+        self.failure
             .as_ref()
-            .map(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+            .map(|s| io::Error::new(io::ErrorKind::InvalidData, s.clone()))
     }
 
     /// Take the structured cause of a terminal failure, if one occurred.
@@ -724,17 +639,11 @@ impl<'a, R: Read + Seek> ZipFile<'a, R> {
         self.terminal_error.as_ref()
     }
 
-    /// Run the CRC-32 and size checks now, without reading the rest of the entry.
-    ///
-    /// Verification normally happens when the stream ends. This lets a caller that already has
-    /// every byte it wants (for example one that streamed the payload straight to a file) put the
-    /// result on record before it keeps or discards the output.
-    ///
-    /// Fails if the entry has not been read to the end: a partial payload has not been verified
-    /// and must not be reported as if it had been.
+    /// Drain any remaining bytes and verify the entire entry. A previous
+    /// failure is permanent, including after `take_terminal_error`.
     pub fn verify_to_end(&mut self) -> Result<()> {
-        if let Some(error) = self.terminal_error.as_ref() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, error.to_string()).into());
+        if let Some(error) = self.latched() {
+            return Err(error.into());
         }
         if !self.finished {
             // Drain the remainder so the CRC and size reflect the whole entry.
@@ -791,104 +700,87 @@ impl<'a, R: Read + Seek> ZipFile<'a, R> {
         }
     }
 
-    fn read_stored(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let budget = budget_for(
-            self.entry.name.as_str(),
-            &self.options,
-            self.produced,
-            self.entry.uncompressed_size,
-        );
-        let Input::Stored {
-            reader,
-            data_start,
-            payload,
-            read,
-            reader_pos,
-        } = &mut self.input
-        else {
-            unreachable!("read_stored called for a non-stored entry");
-        };
-
-        let remaining = payload.saturating_sub(*read);
-        if remaining == 0 {
-            return Ok(0);
-        }
-        if budget.allowance == 0 {
-            return Err(budget.limit_error());
-        }
-        let want = (buf.len() as u64).min(remaining).min(budget.allowance) as usize;
-
-        let target = *data_start + *read;
-        // A stored entry is read strictly forwards, so only the first call needs to seek.
-        if *reader_pos != Some(target) {
-            reader.seek(SeekFrom::Start(target)).map_err(Error::Io)?;
-        }
-        let n = reader.read(&mut buf[..want]).map_err(Error::Io)?;
-        *reader_pos = Some(target + n as u64);
-        *read += n as u64;
-        Ok(n)
-    }
-
-    fn read_deflate(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let budget = budget_for(
-            self.entry.name.as_str(),
-            &self.options,
-            self.produced,
-            self.entry.uncompressed_size,
-        );
+    fn decode(&mut self, buf: &mut [u8]) -> Result<usize> {
         match &mut self.input {
-            Input::Deflate(state) => state.read(buf, &budget),
-            _ => unreachable!("read_deflate called for a non-deflate entry"),
+            Input::Stored {
+                reader,
+                data_start,
+                payload,
+                read,
+                reader_pos,
+            } => {
+                if self.options.verify_size && *payload != self.entry.uncompressed_size {
+                    return Err(Error::SizeMismatch {
+                        entry: self.entry.name.clone(),
+                        expected: self.entry.uncompressed_size,
+                        actual: *payload,
+                    });
+                }
+                let want = (buf.len() as u64).min(*payload - *read) as usize;
+                if want == 0 {
+                    return Ok(0);
+                }
+                let target = *data_start + *read;
+                if *reader_pos != Some(target) {
+                    reader.seek(SeekFrom::Start(target))?;
+                }
+                let n = reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(Error::malformed("truncated Stored entry"));
+                }
+                *reader_pos = Some(target + n as u64);
+                *read += n as u64;
+                Ok(n)
+            }
+            Input::Deflate(state) => state.read(buf),
+            Input::DecryptedDeflate(state) => state.read(buf),
+            Input::Codec(decoder) => decoder.read(buf).map_err(Error::Io),
         }
     }
 
-    fn read_codec(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let budget = budget_for(
-            self.entry.name.as_str(),
-            &self.options,
-            self.produced,
-            self.entry.uncompressed_size,
-        );
-        if budget.cap_remaining() == 0 {
-            // Every declared byte has been delivered.
-            return Ok(0);
-        }
-        if budget.allowance == 0 {
-            return Err(budget.limit_error());
-        }
-        let want = (buf.len() as u64)
-            .min(budget.allowance)
-            .min(budget.cap_remaining()) as usize;
-
-        match &mut self.input {
-            // The codec reads through its bounded view of the archive, so the output is clamped
-            // here rather than by the codec: nothing else bounds how much a hostile stream expands.
-            Input::Codec(decoder) => decoder.read(&mut buf[..want]).map_err(Error::Io),
-            _ => unreachable!("read_codec called for an entry with no codec"),
-        }
-    }
-
-    fn read_plain(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let budget = budget_for(
-            self.entry.name.as_str(),
-            &self.options,
-            self.produced,
-            self.entry.uncompressed_size,
-        );
-        let Input::Plain { data, pos } = &mut self.input else {
-            unreachable!("read_plain called for a non-plain entry");
+    fn read_bounded(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let limit = self.options.max_entry_size.unwrap_or(u64::MAX);
+        let declared = if self.options.verify_size {
+            self.entry.uncompressed_size
+        } else {
+            u64::MAX
         };
-        let remaining = data.len().saturating_sub(*pos);
-        if remaining == 0 {
+        let remaining = limit.min(declared).saturating_sub(self.produced);
+        let want = (buf.len() as u64).min(remaining) as usize;
+        if want != 0 {
+            return self.decode(&mut buf[..want]);
+        }
+
+        // A count is not a codec end marker. Probe privately, including on
+        // zero-length entries. Never give the caller an over-budget byte.
+        let mut probe = [0u8; 1];
+        if self.decode(&mut probe)? == 0 {
             return Ok(0);
         }
-        if budget.allowance == 0 {
-            return Err(budget.limit_error());
+        let buffered = match &self.input {
+            Input::Deflate(s) => s.out_write - s.out_served,
+            Input::DecryptedDeflate(s) => s.out_write - s.out_served,
+            _ => 0,
+        };
+        let actual = self.produced.saturating_add(1 + buffered as u64);
+        if self.options.verify_size && self.produced >= self.entry.uncompressed_size {
+            return Err(Error::SizeMismatch {
+                entry: self.entry.name.clone(),
+                expected: self.entry.uncompressed_size,
+                actual,
+            });
         }
-        let want = buf.len().min(remaining).min(budget.allowance as usize);
-        buf[..want].copy_from_slice(&data[*pos..*pos + want]);
-        *pos += want;
-        Ok(want)
+        if self.produced >= limit {
+            return Err(Error::SizeLimitExceeded {
+                entry: self.entry.name.clone(),
+                limit,
+            });
+        }
+        Err(Error::SizeMismatch {
+            entry: self.entry.name.clone(),
+            expected: declared,
+            actual,
+        })
     }
 }
 
@@ -904,20 +796,7 @@ impl<R: Read + Seek> Read for ZipFile<'_, R> {
             return Ok(0);
         }
 
-        let stored = matches!(self.input, Input::Stored { .. });
-        let deflate = matches!(self.input, Input::Deflate(_));
-        let plain = matches!(self.input, Input::Plain { .. });
-        let outcome = if stored {
-            self.read_stored(buf)
-        } else if deflate {
-            self.read_deflate(buf)
-        } else if plain {
-            self.read_plain(buf)
-        } else {
-            self.read_codec(buf)
-        };
-
-        let n = match outcome {
+        let n = match self.read_bounded(buf) {
             Ok(n) => n,
             Err(error) => return Err(self.fail(error)),
         };

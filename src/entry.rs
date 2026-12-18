@@ -117,7 +117,7 @@ impl Compression {
     /// Whether this build can *write* the method.
     ///
     /// Kept separate from [`Compression::is_supported`] because a method can be worth decoding
-    /// without being worth encoding. zstd is the one that is currently decode-only.
+    /// without being worth encoding. Zstandard supports both operations with `zstd`.
     pub fn is_writable(self) -> bool {
         match self {
             Compression::Stored | Compression::Deflate => true,
@@ -137,11 +137,14 @@ impl Compression {
     /// The cargo feature that would teach this build to handle the method.
     ///
     /// Only names features that actually exist, so the hint in an error message is never a dead
-    /// end. Each remaining codec adds its own name here as it lands.
+    /// end.
     pub fn required_feature(self) -> Option<&'static str> {
         match self {
             Compression::Zstd => Some("zstd"),
             Compression::Bzip2 => Some("bzip2"),
+            Compression::Lzma | Compression::Xz => Some("lzma"),
+            Compression::Deflate64 => Some("deflate64"),
+            Compression::Ppmd => Some("ppmd"),
             _ => None,
         }
     }
@@ -178,6 +181,8 @@ pub struct Entry {
     pub(crate) external_attrs: u32,
     pub(crate) version_made_by: u16,
     pub(crate) comment: Option<String>,
+    /// The comment exactly as stored in the central directory, before text decoding.
+    pub(crate) comment_raw: Vec<u8>,
     /// WinZip AES metadata from the `0x9901` extra field, when the entry is AES encrypted.
     pub(crate) aes: Option<AesInfo>,
     /// Modification time from the extended-timestamp (`0x5455`) extra field, in Unix seconds.
@@ -343,6 +348,7 @@ mod tests {
             external_attrs,
             version_made_by,
             comment: None,
+            comment_raw: Vec::new(),
             unix_mtime: None,
             aes: None,
         }

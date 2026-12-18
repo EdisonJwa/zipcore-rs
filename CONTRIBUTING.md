@@ -67,8 +67,9 @@ cargo doc --no-deps --all-features        # with RUSTDOCFLAGS=-D warnings
 ```
 
 CI additionally checks that no `unsafe` appears in `src/`, that every README example compiles
-(`python3 scripts/check-readme-examples.py`), that the default build still has three direct
-dependencies, and runs a time-boxed fuzz pass.
+(`python3 scripts/check-readme-examples.py`), that the default build still has five direct
+dependencies, that both lockfiles pass `cargo audit`, that the fuzz targets resolve against the
+committed `fuzz/Cargo.lock` without changing it, and runs time-boxed passes of both fuzz targets.
 
 ## Code style
 
@@ -109,7 +110,7 @@ adding a row to the CI matrix in `.github/workflows/ci.yml` and to `scripts/chec
 | `bzip2` | method 12, reading | 1.85 |
 | `deflate-zlib-rs` | a faster Deflate backend (~2× compression) | 1.85 |
 | `aes-crypto` | WinZip AES: reads 128/192/256, writes 128/256 | 1.89 |
-| `lzma` | methods 14 and 95 (LZMA and XZ), reading | 1.85 |
+| `lzma` | methods 14 and 95 (LZMA and XZ), reading | 1.88 |
 | `deflate64` | method 9, reading | 1.87 |
 | `ppmd` | method 98, reading | 1.85 |
 
@@ -124,10 +125,12 @@ measured rather than chosen, and it moves when they move. Upgrading to a newer `
 `zstd` is the preferred outcome even if it raises the floor — Rust releases fix things, and pinning an
 old dependency to protect a compiler version nobody is on costs real maintenance currency.
 
-- The floor is **1.85** for the default build, 1.87 with `deflate64`, and 1.89 with `aes-crypto`.
+- The floor is **1.85** for the default build, set by `getrandom`, `cap-primitives`, and `zeroize`.
+  `deflate64` raises it to 1.87, `lzma` to 1.88 through the XZ feature's SHA-2 dependency, and
+  `aes-crypto` to 1.89 through `aes` and `ctutils`.
 - `scripts/msrv-check.ps1` measures every row by building it with that exact toolchain. CI's `msrv`
   job builds one job per row too, so a dependency bump cannot move the floor silently.
-- If you bump a dependency: run `rustup toolchain install 1.85.1 1.87.0 1.89.0` and then
+- If you bump a dependency: run `rustup toolchain install 1.85.1 1.87.0 1.88.0 1.89.0` and then
   `pwsh -File scripts/msrv-check.ps1`, and update the table above plus the README's row when a
   number changes.
 - Do not add a dependency version pin whose only purpose is to keep the floor down. If a new release

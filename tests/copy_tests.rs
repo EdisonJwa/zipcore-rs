@@ -359,7 +359,7 @@ fn reading_a_raw_entry_seeks_once_for_the_whole_entry() {
 
     assert_eq!(out.len() as u64, expected);
 
-    // One seek to read the local header, one to position at the payload ??and crucially not one
+    // One seek to read the local header, one to position at the payload — and crucially not one
     // per chunk, which is what reading this way would otherwise cost.
     let chunks = out.len().div_ceil(16);
     assert!(

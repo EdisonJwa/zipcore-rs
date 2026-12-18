@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod codec_fixtures;
+
 pub const SIG_LOCAL: u32 = 0x0403_4b50;
 pub const SIG_CENTRAL: u32 = 0x0201_4b50;
 pub const SIG_EOCD: u32 = 0x0605_4b50;
@@ -125,7 +127,7 @@ impl ZipBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_entry_inner(
+    pub fn add_entry_inner(
         &mut self,
         name: &str,
         declared_uncompressed: u64,
@@ -206,15 +208,29 @@ impl ZipBuilder {
     /// Add a stored entry whose central directory record uses ZIP64 sentinels plus a ZIP64
     /// extended-information extra field. Pair with [`ZipBuilder::finish_zip64`].
     pub fn add_stored_zip64(&mut self, name: &str, content: &[u8]) -> &mut Self {
+        self.add_stored_with_declared_size(name, content, content.len() as u64, true)
+    }
+
+    /// Add a Stored entry with a caller-chosen uncompressed size, optionally in a ZIP64 record.
+    ///
+    /// This can declare a huge uncompressed size while carrying only a tiny payload, which is the
+    /// shape that must not drive an allocation or be reported as valid.
+    pub fn add_stored_with_declared_size(
+        &mut self,
+        name: &str,
+        content: &[u8],
+        declared_uncompressed: u64,
+        zip64: bool,
+    ) -> &mut Self {
         self.add_entry_inner(
             name,
-            content.len() as u64,
+            declared_uncompressed,
             content.len() as u64,
             content,
             METHOD_STORED,
             0,
             crc32(content),
-            true,
+            zip64,
         )
     }
 

@@ -15,9 +15,10 @@
 //! already authenticates the data and a redundant CRC would be a second thing to get wrong.
 
 use aes::cipher::{KeyIvInit, StreamCipher};
+use ctutils::CtEq;
 use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
 use sha1::Sha1;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
@@ -64,22 +65,29 @@ impl Strength {
     }
 }
 
-/// Derive the encryption key, authentication key and password verifier.
-fn derive(password: &[u8], salt: &[u8], strength: Strength) -> ([u8; 32], [u8; 32], [u8; 2]) {
-    let key_len = strength.key_len();
-    // 2 * key_len + 2 bytes of key material; the tail 2 bytes are the verifier.
-    let mut material = [0u8; 32 * 2 + 2];
-    let len = 2 * key_len + 2;
-    pbkdf2::pbkdf2_hmac::<Sha1>(password, salt, 1000, &mut material[..len]);
+// Keep one guarded key buffer through verification and cipher setup, including early returns.
+struct Derived {
+    bytes: Zeroizing<[u8; 66]>,
+    n: usize,
+}
 
-    let mut enc = [0u8; 32];
-    let mut mac = [0u8; 32];
-    let mut verify = [0u8; 2];
-    enc[..key_len].copy_from_slice(&material[..key_len]);
-    mac[..key_len].copy_from_slice(&material[key_len..2 * key_len]);
-    verify.copy_from_slice(&material[2 * key_len..len]);
-    material.zeroize();
-    (enc, mac, verify)
+impl Derived {
+    fn encryption(&self) -> &[u8] {
+        &self.bytes[..self.n]
+    }
+    fn authentication(&self) -> &[u8] {
+        &self.bytes[self.n..2 * self.n]
+    }
+    fn verifier(&self) -> &[u8] {
+        &self.bytes[2 * self.n..2 * self.n + 2]
+    }
+}
+
+fn derive(password: &[u8], salt: &[u8], strength: Strength) -> Derived {
+    let n = strength.key_len();
+    let mut bytes = Zeroizing::new([0; 66]);
+    pbkdf2::pbkdf2_hmac::<Sha1>(password, salt, 1000, &mut bytes[..2 * n + 2]);
+    Derived { bytes, n }
 }
 
 /// AES-CTR with the WinZip counter convention: 128-bit little-endian, starting at 1.
@@ -93,24 +101,21 @@ enum Cipher {
 }
 
 impl Cipher {
-    fn new(strength: Strength, key: &[u8; 32]) -> Self {
+    fn new(strength: Strength, key: &[u8]) -> Self {
         // Counter block: little-endian 128-bit, initial value 1. Setting byte 0 to 1 is the
         // little-endian encoding of that, since all higher bytes are zero.
         let mut block = [0u8; 16];
         block[0] = 1;
         match strength {
-            Strength::Bits128 => {
-                let k: [u8; 16] = key[..16].try_into().expect("16-byte key");
-                Cipher::Aes128(Box::new(ctr::Ctr128LE::new(&k.into(), &block.into())))
-            }
-            Strength::Bits192 => {
-                let k: [u8; 24] = key[..24].try_into().expect("24-byte key");
-                Cipher::Aes192(Box::new(ctr::Ctr128LE::new(&k.into(), &block.into())))
-            }
-            Strength::Bits256 => {
-                let k: [u8; 32] = key[..32].try_into().expect("32-byte key");
-                Cipher::Aes256(Box::new(ctr::Ctr128LE::new(&k.into(), &block.into())))
-            }
+            Strength::Bits128 => Cipher::Aes128(Box::new(
+                ctr::Ctr128LE::new_from_slices(key, &block).expect("fixed AES key and IV lengths"),
+            )),
+            Strength::Bits192 => Cipher::Aes192(Box::new(
+                ctr::Ctr128LE::new_from_slices(key, &block).expect("fixed AES key and IV lengths"),
+            )),
+            Strength::Bits256 => Cipher::Aes256(Box::new(
+                ctr::Ctr128LE::new_from_slices(key, &block).expect("fixed AES key and IV lengths"),
+            )),
         }
     }
 
@@ -127,7 +132,16 @@ impl Cipher {
 ///
 /// Verifies the password against the 2-byte verifier and the payload against the HMAC before
 /// returning anything, so a caller never sees unauthenticated plaintext.
-pub(crate) fn decrypt(password: &[u8], strength: Strength, data: &[u8]) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn decrypt(password: &[u8], strength: Strength, data: &[u8]) -> Result<Vec<u8>> {
+    decrypt_owned(password, strength, data.to_vec())
+}
+
+pub(crate) fn decrypt_owned(
+    password: &[u8],
+    strength: Strength,
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>> {
     let salt_len = strength.salt_len();
     let header_len = salt_len + 2;
     if data.len() < header_len + HMAC_LEN {
@@ -140,45 +154,30 @@ pub(crate) fn decrypt(password: &[u8], strength: Strength, data: &[u8]) -> Resul
     let ciphertext = &data[header_len..data.len() - HMAC_LEN];
     let tag = &data[data.len() - HMAC_LEN..];
 
-    let (enc_key, mac_key, expected) = derive(password, salt, strength);
-    if expected != verifier {
+    let keys = derive(password, salt, strength);
+    if !bool::from(keys.verifier().ct_eq(verifier)) {
         return Err(Error::WrongPassword);
     }
 
     // Authenticate before decrypting: a forged or corrupted entry is rejected without the
     // plaintext ever reaching the caller.
-    let mut mac = <HmacSha1 as MacKeyInit>::new_from_slice(&mac_key[..strength.key_len()])
+    let mut mac = <HmacSha1 as MacKeyInit>::new_from_slice(keys.authentication())
         .map_err(|_| Error::malformed("invalid HMAC key length"))?;
     mac.update(ciphertext);
-    let full = mac.finalize().into_bytes();
-    // WinZip stores only the leading 10 bytes of the HMAC-SHA1 tag, so compare that prefix.
-    // `verify_slice` expects the full length and would reject a truncated tag.
-    if !constant_time_eq(&full[..HMAC_LEN], tag) {
-        return Err(Error::malformed("AES authentication code does not match"));
-    }
-
-    let mut plain = ciphertext.to_vec();
-    Cipher::new(strength, &enc_key).apply(&mut plain);
-    Ok(plain)
-}
-
-/// Compare two equal-length byte slices without short-circuiting, so a timing signal cannot be
-/// used to forge a tag byte by byte.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    mac.verify_truncated_left(tag)
+        .map_err(|_| Error::malformed("AES authentication code does not match"))?;
+    let len = ciphertext.len();
+    data.copy_within(header_len..header_len + len, 0);
+    data.truncate(len);
+    Cipher::new(strength, keys.encryption()).apply(&mut data);
+    Ok(data)
 }
 
 /// One-shot encryption of a complete entry payload.
 ///
-/// Returns the salt and verifier, the ciphertext, and the authentication code separately so the
-/// writer can place them correctly around the (compressed) payload.
+/// Returns the salt, verifier, ciphertext and authentication code in the order the ZIP format
+/// stores them. The payload is encrypted in its final buffer, so no second copy of the input is
+/// allocated.
 pub(crate) fn encrypt(
     password: &[u8],
     strength: Strength,
@@ -186,21 +185,20 @@ pub(crate) fn encrypt(
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
     debug_assert_eq!(salt.len(), strength.salt_len());
-    let (enc_key, mac_key, verifier) = derive(password, salt, strength);
+    let keys = derive(password, salt, strength);
 
     let mut out = Vec::with_capacity(salt.len() + 2 + plaintext.len() + HMAC_LEN);
     out.extend_from_slice(salt);
-    out.extend_from_slice(&verifier);
+    out.extend_from_slice(keys.verifier());
+    let payload_start = out.len();
+    out.extend_from_slice(plaintext);
+    Cipher::new(strength, keys.encryption()).apply(&mut out[payload_start..]);
 
-    let mut ciphertext = plaintext.to_vec();
-    Cipher::new(strength, &enc_key).apply(&mut ciphertext);
-
-    let mut mac = <HmacSha1 as MacKeyInit>::new_from_slice(&mac_key[..strength.key_len()])
+    let mut mac = <HmacSha1 as MacKeyInit>::new_from_slice(keys.authentication())
         .map_err(|_| Error::malformed("invalid HMAC key length"))?;
-    mac.update(&ciphertext);
+    mac.update(&out[payload_start..]);
     let tag = mac.finalize().into_bytes();
 
-    out.extend_from_slice(&ciphertext);
     out.extend_from_slice(&tag[..HMAC_LEN]);
     Ok(out)
 }

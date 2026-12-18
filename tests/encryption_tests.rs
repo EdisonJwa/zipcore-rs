@@ -5,8 +5,11 @@
 //! directions matter: a scheme that only round-trips against itself can be internally consistent
 //! and still incompatible with every other ZIP implementation.
 
+mod common;
+
 use std::io::Cursor;
 
+use zipcore::error::Kind;
 use zipcore::{Archive, Encryption, Error, FileOptions, ReadOptions, WriteOptions, ZipWriter};
 
 fn archive_with(entries: &[(&str, &[u8], Option<Encryption>)], password: Option<&str>) -> Vec<u8> {
@@ -74,9 +77,9 @@ fn zipcrypto_without_a_password_reports_encrypted() {
     assert!(matches!(error, Error::Encrypted { .. }), "{error:?}");
 }
 
-/// ZipCrypto's password check is a *single byte*, so roughly 1 password in 256 passes it by chance
-/// and is only rejected later, when the "decrypted" bytes fail to inflate. Both outcomes mean the
-/// password was wrong; asserting only on the first made this test fail about once per 256 CI runs.
+/// ZipCrypto's password check is a *single byte*, so a wrong password can pass it by chance and is
+/// then rejected when the decrypted bytes fail an integrity check. Both outcomes mean the password
+/// was wrong.
 #[test]
 fn zipcrypto_with_the_wrong_password_is_rejected() {
     let bytes = archive_with(
@@ -84,49 +87,52 @@ fn zipcrypto_with_the_wrong_password_is_rejected() {
         Some("correct"),
     );
     let error = read_with_password(bytes, "wrong").unwrap_err();
-    match &error {
-        // The usual case: the header check byte gives the password away immediately.
-        Error::WrongPassword => {}
-        // The 1-in-256 case: the check byte matched, so the failure surfaces downstream. This is
-        // still a refusal, never a success, and never plausible-looking data.
-        Error::Malformed(detail) => assert!(
-            detail.contains("DEFLATE") || detail.contains("CRC") || detail.contains("size"),
-            "unexpected downstream failure: {error:?}"
+    // The usual case is the header check byte. A collision surfaces as a decompression failure or
+    // a CRC or size mismatch, all of which classify as malformed or integrity errors.
+    assert!(
+        matches!(
+            error.kind(),
+            Kind::Password | Kind::Malformed | Kind::IntegrityFailure
         ),
-        other => panic!("a wrong password must not be accepted: {other:?}"),
-    }
+        "a wrong password must be refused as a password or integrity failure: {error:?}"
+    );
 }
 
-/// Run the wrong-password path enough times that the 1-in-256 check-byte collision is essentially
-/// certain to occur, and require that it is still always refused. This is the test that would
-/// catch a regression where a colliding check byte let unverified data through.
-///
-/// The collision surfaces as whichever integrity check runs first on the garbage the wrong key
-/// produced: `Malformed` when it fails to inflate, `SizeMismatch` when it inflates short, and
-/// `CrcMismatch` if it happens to inflate to the right length. All are refusals. The invariant is
-/// that it never returns `Ok` and never yields data.
+/// Exercise the 1-in-256 header-check collision without a probabilistic loop. The central
+/// directory stores the CRC-32 whose high byte is the expected check value, so trying all 256 high
+/// bytes finds the one that lets the wrong password through the header. The garbage it produces
+/// must still be refused downstream.
 #[test]
-fn zipcrypto_wrong_password_is_always_refused_never_succeeds() {
+fn zipcrypto_a_colliding_header_check_still_fails_integrity() {
+    let mut bytes = archive_with(
+        &[("s.txt", b"data", Some(Encryption::ZipCrypto))],
+        Some("correct"),
+    );
+    let central = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .expect("the archive has a central directory header");
+    let crc_high_byte = central + 16 + 3;
+
     let mut saw_collision = false;
-    for _ in 0..2000 {
-        let bytes = archive_with(
-            &[("s.txt", b"data", Some(Encryption::ZipCrypto))],
-            Some("correct"),
-        );
-        match read_with_password(bytes, "wrong") {
+    for check in 0u16..=255 {
+        bytes[crc_high_byte] = check as u8;
+        match read_with_password(bytes.clone(), "wrong") {
             Ok(plain) => panic!("a wrong password produced plaintext: {plain:?}"),
             Err(Error::WrongPassword) => {}
-            // The check byte matched by chance; a downstream integrity check caught it instead.
-            Err(Error::Malformed(_) | Error::SizeMismatch { .. } | Error::CrcMismatch { .. }) => {
-                saw_collision = true
+            Err(error) => {
+                assert!(
+                    matches!(error.kind(), Kind::Malformed | Kind::IntegrityFailure),
+                    "the colliding password must fail a structural or integrity check: {error:?}"
+                );
+                saw_collision = true;
+                break;
             }
-            Err(other) => panic!("a wrong password produced an unexpected outcome: {other:?}"),
         }
     }
     assert!(
         saw_collision,
-        "2000 attempts should have hit the 1-in-256 check-byte collision at least once; \
-         if this fails the collision path is no longer being exercised"
+        "one of the 256 possible check bytes must match the wrong password"
     );
 }
 
@@ -163,6 +169,140 @@ fn writing_an_encrypted_entry_without_a_password_fails() {
 #[cfg(feature = "aes-crypto")]
 mod aes {
     use super::*;
+    #[cfg(any(
+        feature = "bzip2",
+        feature = "deflate64",
+        feature = "lzma",
+        feature = "zstd",
+        feature = "ppmd"
+    ))]
+    mod encrypted_codecs {
+        use super::*;
+
+        use ::aes::cipher::{KeyIvInit, StreamCipher};
+        use hmac::{Hmac, Mac};
+        use sha1::Sha1;
+        use std::io::Read;
+
+        type HmacSha1 = Hmac<Sha1>;
+
+        fn aes_encrypt(plaintext: &[u8], password: &[u8]) -> Vec<u8> {
+            let salt = [0x42u8; 16];
+            let mut key_material = [0u8; 66];
+            pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, 1000, &mut key_material);
+            let (encryption_key, rest) = key_material.split_at(32);
+            let (authentication_key, verifier) = rest.split_at(32);
+
+            let mut counter = [0u8; 16];
+            counter[0] = 1;
+            let mut cipher =
+                ctr::Ctr128LE::<::aes::Aes256>::new_from_slices(encryption_key, &counter).unwrap();
+            let mut out = Vec::with_capacity(salt.len() + 2 + plaintext.len() + 10);
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(verifier);
+            let payload_start = out.len();
+            out.extend_from_slice(plaintext);
+            cipher.apply_keystream(&mut out[payload_start..]);
+
+            let mut mac = <HmacSha1 as hmac::KeyInit>::new_from_slice(authentication_key).unwrap();
+            mac.update(&out[payload_start..]);
+            let tag = mac.finalize().into_bytes();
+            out.extend_from_slice(&tag[..10]);
+            out
+        }
+
+        fn encrypted_archive(
+            actual_method: u16,
+            source_flags: u16,
+            compressed: &[u8],
+            uncompressed_size: u64,
+        ) -> Vec<u8> {
+            let name = b"payload.bin";
+            let sealed = aes_encrypt(compressed, b"fixture");
+            let flags = (source_flags & !((1 << 3) | 1)) | 1;
+            let mut extra = Vec::with_capacity(11);
+            extra.extend_from_slice(&0x9901u16.to_le_bytes());
+            extra.extend_from_slice(&7u16.to_le_bytes());
+            extra.extend_from_slice(&2u16.to_le_bytes()); // AE-2
+            extra.extend_from_slice(b"AE");
+            extra.push(3); // AES-256
+            extra.extend_from_slice(&actual_method.to_le_bytes());
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&99u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // AE-2 CRC
+            out.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&extra);
+            out.extend_from_slice(&sealed);
+
+            let cd_offset = out.len() as u64;
+            let mut central = Vec::new();
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&0x031eu16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&flags.to_le_bytes());
+            central.extend_from_slice(&99u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(name);
+            central.extend_from_slice(&extra);
+            let cd_size = central.len() as u64;
+            out.extend_from_slice(&central);
+
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+            out.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        pub(super) fn assert_encrypted_fixture_round_trips(fixture: &[u8], expected_method: u16) {
+            let mut source = Archive::new(Cursor::new(fixture.to_vec())).unwrap();
+            let entry = source.entries()[0].clone();
+            assert_eq!(entry.method(), expected_method);
+            let expected = source.read_entry(0).unwrap();
+            let mut compressed = Vec::new();
+            source
+                .raw_reader(0)
+                .unwrap()
+                .read_to_end(&mut compressed)
+                .unwrap();
+
+            let bytes = encrypted_archive(
+                entry.method(),
+                entry.flags(),
+                &compressed,
+                expected.len() as u64,
+            );
+            let options = ReadOptions::default().with_password("fixture");
+            let mut encrypted = Archive::new_with_options(Cursor::new(bytes), options).unwrap();
+            assert!(encrypted.entries()[0].is_aes());
+            assert_eq!(encrypted.read_entry(0).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn aes256_round_trips_through_our_own_reader() {
@@ -267,5 +407,63 @@ mod aes {
             bytes.len()
         );
         assert_eq!(read_with_password(bytes, "pw").unwrap(), payload);
+    }
+
+    #[cfg(feature = "deflate64")]
+    #[test]
+    fn encrypted_deflate64_entry_decodes() {
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_DEFLATE64,
+            9,
+        );
+    }
+
+    #[cfg(feature = "bzip2")]
+    #[test]
+    fn encrypted_bzip2_entry_decodes() {
+        let mut builder = common::ZipBuilder::new();
+        builder.add_bzip2(
+            "payload.txt",
+            b"encrypted bzip2 payload ".repeat(100).as_slice(),
+        );
+        encrypted_codecs::assert_encrypted_fixture_round_trips(&builder.finish(), 12);
+    }
+
+    #[cfg(feature = "lzma")]
+    #[test]
+    fn encrypted_lzma_entry_decodes() {
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_LZMA,
+            14,
+        );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn encrypted_zstd_entry_decodes() {
+        let mut builder = common::ZipBuilder::new();
+        builder.add_zstd(
+            "payload.txt",
+            b"encrypted zstd payload ".repeat(100).as_slice(),
+        );
+        encrypted_codecs::assert_encrypted_fixture_round_trips(&builder.finish(), 93);
+    }
+
+    #[cfg(feature = "lzma")]
+    #[test]
+    fn encrypted_xz_entry_decodes() {
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_XZ,
+            95,
+        );
+    }
+
+    #[cfg(feature = "ppmd")]
+    #[test]
+    fn encrypted_ppmd_entry_decodes() {
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_PPMD,
+            98,
+        );
     }
 }

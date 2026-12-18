@@ -27,14 +27,14 @@ pub(crate) const OUT_BUF_SIZE: usize = 64 * 1024;
 /// The largest value a 32-bit ZIP field can hold.
 ///
 /// A field of exactly this value is the ZIP64 sentinel (`0xFFFFFFFF`), not a literal size, so
-/// every comparison against it must treat the boundary as "needs ZIP64" ??see [`needs_zip64`].
+/// every comparison against it must treat the boundary as "needs ZIP64" — see [`needs_zip64`].
 const ZIP32_MAX: u64 = u32::MAX as u64;
 
 /// Whether a value cannot be stored literally in a 32-bit field.
 ///
-/// `>=` rather than `>`: `u32::MAX` is itself the sentinel, so a size of exactly 4 GiB ??1 must
+/// `>=` rather than `>`: `u32::MAX` is itself the sentinel, so a size of exactly 4 GiB − 1 must
 /// go in the ZIP64 extra field or the reader will look for one that is not there.
-fn needs_zip64(value: u64) -> bool {
+pub(crate) fn needs_zip64(value: u64) -> bool {
     value >= ZIP32_MAX
 }
 
@@ -42,9 +42,10 @@ fn needs_zip64(value: u64) -> bool {
 pub const DEFAULT_COMPRESSION_LEVEL: u8 = 6;
 
 /// Archive-level settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WriteOptions {
-    /// Compression used for entries that do not override it.
+    /// The default Deflate/6 file settings inherit this method and the archive level.
+    /// All other method/level pairs are explicit.
     pub compression: Compression,
     /// Deflate level, clamped to `0..=10`.
     pub compression_level: u8,
@@ -62,6 +63,39 @@ pub struct WriteOptions {
     /// outside its destination directory is a defect regardless of intent. Turn it on only
     /// when deliberately producing such an archive.
     pub allow_unsafe_names: bool,
+}
+
+impl std::fmt::Debug for WriteOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteOptions")
+            .field("compression", &self.compression)
+            .field("compression_level", &self.compression_level)
+            .field("comment", &self.comment)
+            .field("has_password", &self.password.is_some())
+            .field("allow_unsafe_names", &self.allow_unsafe_names)
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for WriteOptions {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+        *self = Self::default();
+    }
+}
+
+impl WriteOptions {
+    /// The default Deflate/6 pair inherits both archive settings. Other pairs
+    /// are explicit, including Stored and any non-default Deflate level.
+    pub(crate) fn settings(&self, file: &FileOptions) -> (Compression, u8) {
+        if file.compression == Compression::Deflate
+            && file.compression_level == DEFAULT_COMPRESSION_LEVEL
+        {
+            (self.compression, self.compression_level)
+        } else {
+            (file.compression, file.compression_level)
+        }
+    }
 }
 
 impl Default for WriteOptions {
@@ -104,6 +138,9 @@ pub enum Encryption {
 #[derive(Debug, Clone)]
 pub struct FileOptions {
     /// Compression method for this entry.
+    ///
+    /// The default Deflate/6 pair inherits [`WriteOptions::compression`] and
+    /// [`WriteOptions::compression_level`]. Any other method or level is explicit.
     pub compression: Compression,
     /// Deflate level, clamped to `0..=10`.
     pub compression_level: u8,
@@ -157,6 +194,9 @@ impl FileOptions {
     }
 
     /// Options for a Deflate entry at `level` (clamped to `0..=10`).
+    ///
+    /// Level 6 is the default pair and therefore inherits the archive-level method and level.
+    /// Use a different level when this entry must stay Deflate regardless of archive settings.
     pub fn deflate(level: u8) -> Self {
         Self {
             compression: Compression::Deflate,
@@ -232,10 +272,36 @@ pub(crate) enum Encoder {
     #[cfg(feature = "deflate-zlib-rs")]
     DeflateZlib(flate2::write::DeflateEncoder<Vec<u8>>),
     /// A codec that owns its own output buffer. The archive's sink is drained from that buffer
-    /// after each write, so the codec never has to own the sink itself ??which is what would
+    /// after each write, so the codec never has to own the sink itself — which is what would
     /// otherwise make the writer self-referential.
     #[cfg(feature = "zstd")]
     Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+}
+
+/// Scratch space for a compressed entry.
+///
+/// Encrypted entries scrub this buffer on drop. Unencrypted entries avoid the per-entry zeroing
+/// cost, which matters when writing tens of thousands of small members.
+struct WorkBuffer {
+    bytes: Vec<u8>,
+    scrub: bool,
+}
+
+impl WorkBuffer {
+    fn new(size: usize, scrub: bool) -> Self {
+        Self {
+            bytes: vec![0u8; size],
+            scrub,
+        }
+    }
+}
+
+impl Drop for WorkBuffer {
+    fn drop(&mut self) {
+        if self.scrub {
+            zeroize::Zeroize::zeroize(&mut self.bytes);
+        }
+    }
 }
 
 /// State for the entry currently being written.
@@ -256,7 +322,7 @@ struct EntryState {
     uncompressed: u64,
     compressed: u64,
     encoder: Encoder,
-    out_buf: Vec<u8>,
+    out_buf: WorkBuffer,
     /// (vendor version, strength, real method) when the entry is WinZip AES encrypted.
     aes: Option<(u16, u8, u16)>,
     /// Set when the entry is encrypted. Payload bytes are accumulated here instead of going to the
@@ -269,7 +335,7 @@ struct EntryState {
 struct Pending {
     scheme: Encryption,
     /// Compressed-but-not-yet-encrypted payload.
-    payload: Vec<u8>,
+    payload: zeroize::Zeroizing<Vec<u8>>,
 }
 
 /// Builds a ZIP archive.
@@ -295,7 +361,10 @@ struct Pending {
 /// ```
 pub struct ZipWriter<W: Write + Seek> {
     writer: W,
-    options: WriteOptions,
+    options: zeroize::Zeroizing<WriteOptions>,
+    // The source comment can contain arbitrary bytes. The original length is
+    // needed because a generic Write + Seek sink cannot be truncated.
+    append: Option<(Vec<u8>, u64)>,
     records: Vec<CentralRecord>,
     current: Option<EntryState>,
     finished: bool,
@@ -333,8 +402,9 @@ impl<W: Write + Seek> ZipWriter<W> {
 
     /// Create a writer with explicit archive-level options.
     ///
-    /// Fails if the sink is not empty ??see [`ZipWriter::new`].
+    /// Fails if the sink is not empty — see [`ZipWriter::new`].
     pub fn new_with_options(mut writer: W, options: WriteOptions) -> Result<Self> {
+        let options = zeroize::Zeroizing::new(options);
         // Refuse to scribble over an existing archive. This used to be a `Self` and would
         // silently destroy everything already in the sink.
         let len = writer.seek(SeekFrom::End(0)).map_err(Error::Io)?;
@@ -347,6 +417,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         Ok(Self {
             writer,
             options,
+            append: None,
             records: Vec::new(),
             current: None,
             finished: false,
@@ -358,12 +429,9 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// Create a writer that appends to the archive already in `writer`.
     ///
     /// The existing central directory is parsed and rewritten after the new entries, so the
-    /// result is one archive containing the old entries followed by the new ones. The previous
-    /// end-of-central-directory record and central directory are left in the bytes but are no
-    /// longer referenced, which is what every other ZIP implementation does too.
-    ///
-    /// Fails if `writer` does not hold a readable archive, or if it is encrypted or uses a
-    /// feature this crate cannot parse.
+    /// result is one archive containing the old entries followed by the new ones.
+    /// The writer and source must refer to identical initial bytes. Appending
+    /// rewrites the directory in place, so use a copy if rollback is required.
     pub fn new_append<R>(mut writer: W, mut source: R) -> Result<Self>
     where
         R: std::io::Read + Seek,
@@ -372,17 +440,25 @@ impl<W: Write + Seek> ZipWriter<W> {
         let archive = crate::Archive::new(&mut source)?;
         let mut records = Vec::with_capacity(archive.len());
         for entry in archive.entries() {
-            records.push(central_record_from_entry(entry)?);
+            let mut record = central_record_from_entry(entry)?;
+            record.header_offset = archive.absolute_offset(entry.header_offset())?;
+            record.zip64_offset = needs_zip64(record.header_offset);
+            records.push(record);
         }
 
         // Append at the point the old central directory started, so the orphaned records are
         // overwritten rather than accumulated on every append.
         let offset = archive.central_directory_offset();
+        let original_len = writer.seek(SeekFrom::End(0))?;
+        if original_len != archive.file_len() || offset > original_len {
+            return Err(Error::malformed("append sink and source lengths disagree"));
+        }
         writer.seek(SeekFrom::Start(offset)).map_err(Error::Io)?;
 
         Ok(Self {
             writer,
-            options: WriteOptions::default(),
+            options: zeroize::Zeroizing::new(WriteOptions::default()),
+            append: Some((archive.comment().to_vec(), original_len)),
             records,
             current: None,
             finished: false,
@@ -439,7 +515,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         }
         let options = FileOptions {
             compression: Compression::Stored,
-            unix_mode: Some(options.unix_mode.unwrap_or(0o120_777)),
+            unix_mode: Some(S_IFLNK | (options.unix_mode.unwrap_or(0o777) & 0o7777)),
             ..options.clone()
         };
         self.add_file(name, target.as_bytes(), &options)
@@ -455,17 +531,10 @@ impl<W: Write + Seek> ZipWriter<W> {
 
     /// Write an entry whose payload is already compressed, copying it verbatim.
     ///
-    /// The name, method, CRC-32, sizes and attributes are taken from `entry` and written without
-    /// inspecting the bytes, so an entry using a compression method this crate cannot decode ??    /// or one that is encrypted ??still copies faithfully. `payload` must yield exactly
-    /// `entry.compressed_size()` bytes; a short source is reported rather than silently
-    /// truncating the archive.
-    ///
-    /// Because the sizes are known up front, ZIP64 fields are chosen exactly and the local header
-    /// needs no patching. That also means an entry past 4 GiB copies correctly *without* a size
-    /// hint, unlike the streaming path.
-    ///
-    /// The data-descriptor flag is dropped: it describes how the source was written, and this
-    /// writer always records real sizes in the local header.
+    /// Copy exactly the compressed length. Short reads and source failures
+    /// latch the writer after the header has been emitted. Traditional
+    /// encryption with bit 3 set keeps its time-based password check and
+    /// descriptor. Other entries use explicit local sizes.
     pub fn add_preserved<R: Read>(&mut self, entry: &Entry, payload: &mut R) -> Result<()> {
         if self.finished {
             return Err(Error::WriterFinished);
@@ -487,23 +556,33 @@ impl<W: Write + Seek> ZipWriter<W> {
 
         let name = entry.name_raw();
         check_name_len(name)?;
-        let comment = entry
-            .comment()
-            .map(|comment| comment.as_bytes().to_vec())
-            .unwrap_or_default();
+        let comment = entry.comment_raw.clone();
         if comment.len() > u16::MAX as usize {
             return Err(Error::malformed("entry comment too long"));
         }
 
         let compressed_size = entry.compressed_size();
         let uncompressed_size = entry.uncompressed_size();
-        let flags = entry.flags & !FLAG_DATA_DESCRIPTOR;
+        let descriptor = entry.is_encrypted() && !entry.is_aes() && entry.has_data_descriptor();
+        let flags = if descriptor {
+            entry.flags
+        } else {
+            entry.flags & !FLAG_DATA_DESCRIPTOR
+        };
         let (dos_date, dos_time) = entry.dos_timestamp();
 
         let header_offset = self.writer.stream_position().map_err(Error::Io)?;
         let zip64_sizes = needs_zip64(compressed_size) || needs_zip64(uncompressed_size);
         let zip64_offset = needs_zip64(header_offset);
-        let extra_len = if zip64_sizes { 20usize } else { 0 };
+        let mut metadata = Vec::new();
+        append_metadata(
+            &mut metadata,
+            entry
+                .aes
+                .map(|a| (a.vendor_version, a.strength, a.actual_method)),
+            entry.unix_mtime(),
+        );
+        let extra_len = element_extra_len(zip64_sizes) + metadata.len();
         let version = if zip64_sizes || zip64_offset {
             45u16
         } else {
@@ -512,6 +591,8 @@ impl<W: Write + Seek> ZipWriter<W> {
         let size_field = |value: u64| {
             if zip64_sizes {
                 u32::MAX
+            } else if descriptor {
+                0
             } else {
                 value as u32
             }
@@ -524,7 +605,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         header.extend_from_slice(&entry.method().to_le_bytes());
         header.extend_from_slice(&dos_time.to_le_bytes());
         header.extend_from_slice(&dos_date.to_le_bytes());
-        header.extend_from_slice(&entry.crc32().to_le_bytes());
+        header.extend_from_slice(&if descriptor { 0 } else { entry.crc32() }.to_le_bytes());
         header.extend_from_slice(&size_field(compressed_size).to_le_bytes());
         header.extend_from_slice(&size_field(uncompressed_size).to_le_bytes());
         header.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -536,6 +617,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             header.extend_from_slice(&uncompressed_size.to_le_bytes());
             header.extend_from_slice(&compressed_size.to_le_bytes());
         }
+        header.extend_from_slice(&metadata);
         if let Err(error) = self.writer.write_all(&header) {
             return Err(self.latch_io(error));
         }
@@ -543,8 +625,12 @@ impl<W: Write + Seek> ZipWriter<W> {
         let mut copied = 0u64;
         let mut buffer = vec![0u8; 64 * 1024];
         while copied < compressed_size {
-            let want = ((compressed_size - copied) as usize).min(buffer.len());
-            let read = payload.read(&mut buffer[..want]).map_err(Error::Io)?;
+            let want = (compressed_size - copied).min(buffer.len() as u64) as usize;
+            let read = match payload.read(&mut buffer[..want]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(self.latch_io(e)),
+            };
             if read == 0 {
                 let detail = format!(
                     "payload for `{}` ended after {copied} of {compressed_size} bytes",
@@ -567,6 +653,17 @@ impl<W: Write + Seek> ZipWriter<W> {
             copied += read as u64;
         }
 
+        if descriptor {
+            let bytes = data_descriptor(
+                entry.crc32(),
+                compressed_size,
+                uncompressed_size,
+                zip64_sizes,
+            );
+            if let Err(e) = self.writer.write_all(&bytes) {
+                return Err(self.latch_io(e));
+            }
+        }
         self.records.push(CentralRecord {
             name: name.to_vec(),
             flags,
@@ -593,7 +690,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// Copy every entry from `source` into this archive without recompressing.
     ///
     /// Returns the number of entries copied. Because the payloads are copied byte for byte, the
-    /// compressed sizes in the result are identical to the source's ??nothing is inflated and
+    /// compressed sizes in the result are identical to the source's — nothing is inflated and
     /// nothing is deflated again.
     ///
     /// The archive-level comment is not copied; set [`WriteOptions::comment`] when constructing
@@ -702,7 +799,12 @@ impl<W: Write + Seek> ZipWriter<W> {
         // Defensive: the borrow checker prevents this in safe code.
         self.end_entry()?;
 
-        let compression = options.compression;
+        let (compression, level) = self.options.settings(options);
+        let compression = if is_dir {
+            Compression::Stored
+        } else {
+            compression
+        };
         if !compression.is_writable() {
             let method = compression.method_id();
             let entry = name.to_string();
@@ -714,12 +816,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 Error::UnsupportedCompression { entry, method }
             });
         }
-        // A directory has no contents, so it is always stored.
-        let method = if is_dir {
-            METHOD_STORED
-        } else {
-            compression.method_id()
-        };
+        let method = compression.method_id();
 
         let mut encoded_name = name.as_bytes().to_vec();
         if is_dir && !encoded_name.ends_with(b"/") {
@@ -732,7 +829,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         let display_name = String::from_utf8_lossy(&encoded_name).into_owned();
 
         let mut flags = 0u16;
-        if !encoded_name.is_ascii() {
+        if !encoded_name.is_ascii() || options.comment.as_ref().is_some_and(|c| !c.is_ascii()) {
             flags |= FLAG_UTF8;
         }
         if options.encryption.is_some() {
@@ -845,26 +942,23 @@ impl<W: Write + Seek> ZipWriter<W> {
             external_attrs |= mode << 16;
         }
 
-        let encoder = if is_dir || method == METHOD_STORED {
+        let encoder = if is_dir || real_method == METHOD_STORED {
             Encoder::Stored
         } else {
             match compression {
                 Compression::Deflate => {
                     #[cfg(not(feature = "deflate-zlib-rs"))]
                     {
-                        Encoder::Deflate(take_compressor(
-                            &mut self.spare_compressor,
-                            options.compression_level,
-                        ))
+                        Encoder::Deflate(take_compressor(&mut self.spare_compressor, level))
                     }
                     #[cfg(feature = "deflate-zlib-rs")]
                     {
-                        new_deflate_encoder(options.compression_level)
+                        new_deflate_encoder(level)
                     }
                 }
                 #[cfg(feature = "zstd")]
                 Compression::Zstd => {
-                    let level = zstd_level(options.compression_level);
+                    let level = zstd_level(level);
                     let encoder =
                         zstd::stream::write::Encoder::new(Vec::with_capacity(OUT_BUF_SIZE), level)
                             .map_err(Error::Io)?;
@@ -880,6 +974,11 @@ impl<W: Write + Seek> ZipWriter<W> {
             }
         };
 
+        let out_buf_size = if is_dir || real_method == METHOD_STORED {
+            0
+        } else {
+            OUT_BUF_SIZE
+        };
         self.current = Some(EntryState {
             name: display_name,
             encoded_name,
@@ -897,7 +996,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             uncompressed: 0,
             compressed: 0,
             encoder,
-            out_buf: vec![0u8; OUT_BUF_SIZE],
+            out_buf: WorkBuffer::new(out_buf_size, options.encryption.is_some()),
             aes: if is_aes {
                 Some((
                     2,
@@ -913,7 +1012,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             },
             pending: options.encryption.map(|scheme| Pending {
                 scheme,
-                payload: Vec::new(),
+                payload: zeroize::Zeroizing::new(Vec::new()),
             }),
         });
         Ok(())
@@ -1027,12 +1126,17 @@ impl<W: Write + Seek> ZipWriter<W> {
                     Encoder::Deflate(compressor) => compressor.as_mut(),
                     _ => unreachable!("only miniz deflate entries reach this loop"),
                 };
-                let result = deflate(compressor, remaining, &mut state.out_buf, MZFlush::None);
+                let result = deflate(
+                    compressor,
+                    remaining,
+                    &mut state.out_buf.bytes,
+                    MZFlush::None,
+                );
                 (result.bytes_consumed, result.bytes_written, result.status)
             };
 
             if written > 0 {
-                let chunk = state.out_buf[..written].to_vec();
+                let chunk = state.out_buf.bytes[..written].to_vec();
                 self.emit(state, &chunk)?;
             }
 
@@ -1084,7 +1188,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         }
 
         // Take the encoder out: finishing consumes it, and each kind finishes differently. The
-        // placeholder is never read ??the entry is complete after this.
+        // placeholder is never read — the entry is complete after this.
         match std::mem::replace(&mut state.encoder, Encoder::Stored) {
             Encoder::Stored => {}
             Encoder::Deflate(mut compressor) => {
@@ -1093,13 +1197,13 @@ impl<W: Write + Seek> ZipWriter<W> {
                         let result = deflate(
                             compressor.as_mut(),
                             &[],
-                            &mut state.out_buf,
+                            &mut state.out_buf.bytes,
                             MZFlush::Finish,
                         );
                         (result.bytes_written, result.status)
                     };
                     if written > 0 {
-                        let chunk = state.out_buf[..written].to_vec();
+                        let chunk = state.out_buf.bytes[..written].to_vec();
                         self.emit(&mut state, &chunk).map_err(Error::Io)?;
                     }
                     match status {
@@ -1149,7 +1253,11 @@ impl<W: Write + Seek> ZipWriter<W> {
             return Err(error);
         }
 
-        let crc32 = state.crc.clone().finalize();
+        let crc32 = if state.aes.is_some() {
+            0
+        } else {
+            state.crc.clone().finalize()
+        };
         let data_end = self.writer.stream_position().map_err(Error::Io)?;
 
         // Patch the CRC-32 and sizes in the local file header.
@@ -1237,7 +1345,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                     password,
                     check,
                     &entropy,
-                    &pending.payload,
+                    pending.payload.as_slice(),
                 ))
             }
             Encryption::Aes256 | Encryption::Aes128 => {
@@ -1250,7 +1358,12 @@ impl<W: Write + Seek> ZipWriter<W> {
                     };
                     let mut salt = vec![0u8; strength.salt_len()];
                     fill_random(&mut salt)?;
-                    crate::crypto::aes::encrypt(password, strength, &salt, &pending.payload)
+                    crate::crypto::aes::encrypt(
+                        password,
+                        strength,
+                        &salt,
+                        pending.payload.as_slice(),
+                    )
                 }
                 #[cfg(not(feature = "aes-crypto"))]
                 {
@@ -1265,12 +1378,16 @@ impl<W: Write + Seek> ZipWriter<W> {
     fn write_central_directory(&mut self) -> Result<()> {
         // Validate everything that can be checked before anything is written, so the common
         // failure modes leave `records` untouched and the writer recoverable.
-        let comment = self
-            .options
-            .comment
-            .as_ref()
-            .map(|c| c.as_bytes().to_vec())
-            .unwrap_or_default();
+        let comment = match &self.append {
+            Some((comment, _)) => comment.clone(),
+            None => self
+                .options
+                .comment
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        };
         if comment.len() > u16::MAX as usize {
             return Err(Error::malformed("archive comment too long"));
         }
@@ -1290,12 +1407,49 @@ impl<W: Write + Seek> ZipWriter<W> {
         records: &[CentralRecord],
         comment: &[u8],
     ) -> Result<()> {
-        let cd_offset = self.writer.stream_position().map_err(Error::Io)?;
+        let mut cd_offset = self.writer.stream_position()?;
+        let count = records.len() as u64;
+        let mut planned_cd_size = 0u64;
+        let mut scratch = Vec::new();
+        for record in records {
+            scratch.clear();
+            write_central_record_into(&mut scratch, record)?;
+            planned_cd_size = planned_cd_size
+                .checked_add(scratch.len() as u64)
+                .ok_or_else(|| Error::malformed("directory size overflow"))?;
+        }
+
+        if let Some((_, old_end)) = self.append {
+            // A shorter rebuilt directory (e.g. unknown extras) must not leave
+            // a stale end record after the new one. Align the complete central
+            // directory and trailer, including ZIP64 records, to the old end.
+            let base_size = (EOCD_LEN + comment.len()) as u64;
+            let candidate_offset = old_end
+                .saturating_sub(base_size)
+                .saturating_sub(planned_cd_size);
+            let zip64_trailer = if count > u16::MAX as u64
+                || needs_zip64(planned_cd_size)
+                || needs_zip64(candidate_offset)
+            {
+                (ZIP64_EOCD_MIN_LEN + ZIP64_LOCATOR_LEN) as u64
+            } else {
+                0
+            };
+            let total_size = base_size
+                .checked_add(planned_cd_size)
+                .and_then(|size| size.checked_add(zip64_trailer))
+                .ok_or_else(|| Error::malformed("directory size overflow"))?;
+            let aligned = old_end.saturating_sub(total_size);
+            if aligned > cd_offset {
+                cd_offset = self.writer.seek(SeekFrom::Start(aligned))?;
+            }
+        }
         let mut cd_size = 0u64;
         for record in records {
-            cd_size += self.write_central_record(record)?;
+            cd_size = cd_size
+                .checked_add(self.write_central_record(record)?)
+                .ok_or_else(|| Error::malformed("directory size overflow"))?;
         }
-        let count = records.len() as u64;
 
         if count > u16::MAX as u64 || needs_zip64(cd_offset) || needs_zip64(cd_size) {
             let zip64_eocd_offset = self.writer.stream_position().map_err(Error::Io)?;
@@ -1353,84 +1507,8 @@ impl<W: Write + Seek> ZipWriter<W> {
 
     /// Returns the number of bytes written.
     pub(crate) fn write_central_record(&mut self, record: &CentralRecord) -> Result<u64> {
-        let sizes_need_zip64 = record.zip64_sizes;
-        let offset_needs_zip64 = record.zip64_offset;
-
-        // Backstop: a size that overflowed 32 bits without a reserved ZIP64 field would
-        // silently truncate, so refuse instead.
-        if (!sizes_need_zip64
-            && (needs_zip64(record.uncompressed_size) || needs_zip64(record.compressed_size)))
-            || (!offset_needs_zip64 && needs_zip64(record.header_offset))
-        {
-            return Err(Error::Zip64Required {
-                entry: String::from_utf8_lossy(&record.name).into_owned(),
-            });
-        }
-
-        // The ZIP64 extra field carries only the values that are sentinels, in spec order:
-        // uncompressed size, compressed size, then local header offset.
-        let mut extra = Vec::new();
-        let zip64_len = usize::from(sizes_need_zip64) * 16 + usize::from(offset_needs_zip64) * 8;
-        if zip64_len > 0 {
-            extra.extend_from_slice(&EXTRA_ZIP64.to_le_bytes());
-            extra.extend_from_slice(&(zip64_len as u16).to_le_bytes());
-            if sizes_need_zip64 {
-                extra.extend_from_slice(&record.uncompressed_size.to_le_bytes());
-                extra.extend_from_slice(&record.compressed_size.to_le_bytes());
-            }
-            if offset_needs_zip64 {
-                extra.extend_from_slice(&record.header_offset.to_le_bytes());
-            }
-        }
-        // The extended-timestamp field goes in the central record too, so a reader that only
-        // looks at the directory still sees the precise time.
-        if let Some((vendor_version, strength, real_method)) = record.aes {
-            extra.extend_from_slice(&crate::spec::EXTRA_WINZIP_AES.to_le_bytes());
-            extra.extend_from_slice(&(crate::spec::EXTRA_WINZIP_AES_LEN as u16).to_le_bytes());
-            extra.extend_from_slice(&vendor_version.to_le_bytes());
-            extra.extend_from_slice(b"AE");
-            extra.push(strength);
-            extra.extend_from_slice(&real_method.to_le_bytes());
-        }
-        if let Some(unix) = record.unix_mtime {
-            extra.extend_from_slice(&EXTRA_EXTENDED_TIMESTAMP.to_le_bytes());
-            extra.extend_from_slice(&(EXTRA_TIMESTAMP_MTIME_LEN as u16).to_le_bytes());
-            extra.push(EXTENDED_TIMESTAMP_FLAG_MTIME);
-            extra.extend_from_slice(&(unix as u32).to_le_bytes());
-        }
-
-        let version = if sizes_need_zip64 || offset_needs_zip64 {
-            45u16
-        } else {
-            20u16
-        };
-
-        let mut out = Vec::with_capacity(
-            CENTRAL_DIR_LEN + record.name.len() + extra.len() + record.comment.len(),
-        );
-        out.extend_from_slice(&CENTRAL_DIR_SIG.to_le_bytes());
-        out.extend_from_slice(&record.version_made_by.to_le_bytes());
-        out.extend_from_slice(&version.to_le_bytes());
-        out.extend_from_slice(&record.flags.to_le_bytes());
-        out.extend_from_slice(&record.method.to_le_bytes());
-        out.extend_from_slice(&record.dos_time.to_le_bytes());
-        out.extend_from_slice(&record.dos_date.to_le_bytes());
-        out.extend_from_slice(&record.crc32.to_le_bytes());
-        out.extend_from_slice(&local_size(record.compressed_size, sizes_need_zip64).to_le_bytes());
-        out.extend_from_slice(
-            &local_size(record.uncompressed_size, sizes_need_zip64).to_le_bytes(),
-        );
-        out.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(record.comment.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
-        out.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
-        out.extend_from_slice(&record.external_attrs.to_le_bytes());
-        out.extend_from_slice(&local_size(record.header_offset, offset_needs_zip64).to_le_bytes());
-        out.extend_from_slice(&record.name);
-        out.extend_from_slice(&extra);
-        out.extend_from_slice(&record.comment);
-
+        let mut out = Vec::new();
+        write_central_record_into(&mut out, record)?;
         self.writer.write_all(&out).map_err(Error::Io)?;
         Ok(out.len() as u64)
     }
@@ -1525,7 +1603,13 @@ impl<W: Write + Seek> Write for ZipWriterEntry<'_, W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.zip.writer.flush()
+        if let Some(e) = self.zip.latched_io_error() {
+            return Err(e);
+        }
+        self.zip
+            .writer
+            .flush()
+            .map_err(|e| self.zip.latch_io(e).into())
     }
 }
 
@@ -1540,15 +1624,12 @@ impl<W: Write + Seek> Drop for ZipWriterEntry<'_, W> {
 /// Rebuild the writer-side record for an entry read from an existing archive.
 ///
 /// Used by [`ZipWriter::new_append`]: the container is re-emitted from the parsed central
-/// directory, so the values must survive the round trip exactly ??including whether the original
+/// directory, so the values must survive the round trip exactly — including whether the original
 /// used ZIP64 sentinels, since a record that carried one must keep carrying it.
 fn central_record_from_entry(entry: &Entry) -> Result<CentralRecord> {
     let name = entry.name_raw().to_vec();
     check_name_len(&name)?;
-    let comment = entry
-        .comment()
-        .map(|comment| comment.as_bytes().to_vec())
-        .unwrap_or_default();
+    let comment = entry.comment_raw.clone();
     if comment.len() > u16::MAX as usize {
         return Err(Error::malformed("entry comment too long"));
     }
@@ -1558,7 +1639,7 @@ fn central_record_from_entry(entry: &Entry) -> Result<CentralRecord> {
     let offset = entry.header_offset();
     Ok(CentralRecord {
         name,
-        flags: entry.flags() & !FLAG_DATA_DESCRIPTOR,
+        flags: entry.flags(),
         method: entry.method(),
         dos_date,
         dos_time,
@@ -1582,7 +1663,7 @@ fn central_record_from_entry(entry: &Entry) -> Result<CentralRecord> {
 ///
 /// The cast would otherwise truncate silently, and since the header's own `name_len` field then
 /// disagrees with the bytes actually written, every reader would look for the payload at the
-/// wrong offset ??including this crate's.
+/// wrong offset — including this crate's.
 pub(crate) fn check_name_len(name: &[u8]) -> Result<()> {
     if name.len() > u16::MAX as usize {
         return Err(Error::malformed(format!(
@@ -1768,6 +1849,20 @@ pub(crate) fn write_archive_trailer<W: Write>(
 fn write_central_record_into(out: &mut Vec<u8>, record: &CentralRecord) -> Result<()> {
     let sizes_need_zip64 = record.zip64_sizes;
     let offset_needs_zip64 = record.zip64_offset;
+
+    // Backstop: a size that overflowed 32 bits without a reserved ZIP64 field would
+    // silently truncate, so refuse instead.
+    if (!sizes_need_zip64
+        && (needs_zip64(record.uncompressed_size) || needs_zip64(record.compressed_size)))
+        || (!offset_needs_zip64 && needs_zip64(record.header_offset))
+    {
+        return Err(Error::Zip64Required {
+            entry: String::from_utf8_lossy(&record.name).into_owned(),
+        });
+    }
+
+    // The ZIP64 extra field carries only the values that are sentinels, in spec order:
+    // uncompressed size, compressed size, then local header offset.
     let mut extra = Vec::new();
     let zip64_len = usize::from(sizes_need_zip64) * 16 + usize::from(offset_needs_zip64) * 8;
     if zip64_len > 0 {
@@ -1781,11 +1876,14 @@ fn write_central_record_into(out: &mut Vec<u8>, record: &CentralRecord) -> Resul
             extra.extend_from_slice(&record.header_offset.to_le_bytes());
         }
     }
+    append_metadata(&mut extra, record.aes, record.unix_mtime);
     let version = if sizes_need_zip64 || offset_needs_zip64 {
         45u16
     } else {
         20u16
     };
+
+    out.reserve(CENTRAL_DIR_LEN + record.name.len() + extra.len() + record.comment.len());
     out.extend_from_slice(&CENTRAL_DIR_SIG.to_le_bytes());
     out.extend_from_slice(&record.version_made_by.to_le_bytes());
     out.extend_from_slice(&version.to_le_bytes());
@@ -1799,14 +1897,50 @@ fn write_central_record_into(out: &mut Vec<u8>, record: &CentralRecord) -> Resul
     out.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
     out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
     out.extend_from_slice(&(record.comment.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
     out.extend_from_slice(&record.external_attrs.to_le_bytes());
     out.extend_from_slice(&local_size(record.header_offset, offset_needs_zip64).to_le_bytes());
     out.extend_from_slice(&record.name);
     out.extend_from_slice(&extra);
     out.extend_from_slice(&record.comment);
+
     Ok(())
+}
+
+pub(crate) fn append_metadata(
+    extra: &mut Vec<u8>,
+    aes: Option<(u16, u8, u16)>,
+    unix_mtime: Option<u64>,
+) {
+    if let Some((vendor_version, strength, real_method)) = aes {
+        extra.extend_from_slice(&crate::spec::EXTRA_WINZIP_AES.to_le_bytes());
+        extra.extend_from_slice(&(crate::spec::EXTRA_WINZIP_AES_LEN as u16).to_le_bytes());
+        extra.extend_from_slice(&vendor_version.to_le_bytes());
+        extra.extend_from_slice(b"AE");
+        extra.push(strength);
+        extra.extend_from_slice(&real_method.to_le_bytes());
+    }
+    if let Some(unix) = unix_mtime {
+        extra.extend_from_slice(&EXTRA_EXTENDED_TIMESTAMP.to_le_bytes());
+        extra.extend_from_slice(&(EXTRA_TIMESTAMP_MTIME_LEN as u16).to_le_bytes());
+        extra.push(EXTENDED_TIMESTAMP_FLAG_MTIME);
+        extra.extend_from_slice(&(unix as u32).to_le_bytes());
+    }
+}
+
+pub(crate) fn data_descriptor(crc: u32, compressed: u64, plain: u64, zip64: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(if zip64 { 24 } else { 16 });
+    bytes.extend_from_slice(&DATA_DESCRIPTOR_SIG.to_le_bytes());
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    for size in [compressed, plain] {
+        if zip64 {
+            bytes.extend_from_slice(&size.to_le_bytes());
+        } else {
+            bytes.extend_from_slice(&(size as u32).to_le_bytes());
+        }
+    }
+    bytes
 }
 
 /// Build the DEFLATE encoder the active backend calls for.
@@ -1853,7 +1987,7 @@ fn take_compressor(spare: &mut Option<Box<CompressorOxide>>, level: u8) -> Box<C
 /// Map the deflate-style `compression_level` (0..=10) onto zstd's range.
 ///
 /// The knob is documented as a deflate level and zstd's scale is different (1..=22), so it is
-/// scaled rather than passed through ??"more" should still mean "more".
+/// scaled rather than passed through — "more" should still mean "more".
 #[cfg(feature = "zstd")]
 fn zstd_level(level: u8) -> i32 {
     let level = i32::from(level.min(10));

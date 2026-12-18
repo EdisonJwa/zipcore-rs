@@ -9,6 +9,7 @@
 //! Callers who need actual secrecy should use the `aes-crypto` feature.
 
 use crate::error::{Error, Result};
+use zeroize::Zeroize;
 
 /// Length of the encryption header that precedes the entry payload.
 pub(crate) const HEADER_LEN: usize = 12;
@@ -51,13 +52,9 @@ pub(crate) struct Keys {
 
 impl Drop for Keys {
     fn drop(&mut self) {
-        // Best-effort scrub. This crate forbids `unsafe`, so a volatile write is not available and
-        // the compiler is technically free to elide these stores. That is an acceptable trade: the
-        // guarantee this crate actually makes is "no unsafe code", and callers needing a hard
-        // scrubbing guarantee must handle key material outside this type.
-        self.key0 = 0;
-        self.key1 = 0;
-        self.key2 = 0;
+        self.key0.zeroize();
+        self.key1.zeroize();
+        self.key2.zeroize();
     }
 }
 
@@ -152,18 +149,27 @@ impl CheckByte {
 }
 
 /// Decrypt a whole entry held in memory. Used by the reading path for small entries and by tests.
-pub(crate) fn decrypt(password: &[u8], check: CheckByte, data: &[u8]) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn decrypt(password: &[u8], check: CheckByte, data: &[u8]) -> Result<Vec<u8>> {
+    decrypt_owned(password, check, data.to_vec())
+}
+
+pub(crate) fn decrypt_owned(
+    password: &[u8],
+    check: CheckByte,
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>> {
     if data.len() < HEADER_LEN {
         return Err(Error::malformed(
             "encrypted entry is shorter than its header",
         ));
     }
-    let (header, payload) = data.split_at(HEADER_LEN);
-    let mut keys = open_header(password, header, check.value())?;
-    Ok(payload
-        .iter()
-        .map(|&cipher| keys.decrypt_byte(cipher))
-        .collect())
+    let mut keys = open_header(password, &data[..HEADER_LEN], check.value())?;
+    for i in HEADER_LEN..data.len() {
+        data[i - HEADER_LEN] = keys.decrypt_byte(data[i]);
+    }
+    data.truncate(data.len() - HEADER_LEN);
+    Ok(data)
 }
 
 /// Encrypt a payload, returning the 12-byte header followed by the ciphertext.

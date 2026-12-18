@@ -81,7 +81,7 @@ fn without_the_feature_a_zstd_entry_is_refused_with_a_usable_message() {
 }
 
 // ---------------------------------------------------------------------------------------
-// bzip2 (method 12) ??decode-only, and a real stream when present
+// bzip2 (method 12) — decode-only, and a real stream when present
 // ---------------------------------------------------------------------------------------
 
 #[test]

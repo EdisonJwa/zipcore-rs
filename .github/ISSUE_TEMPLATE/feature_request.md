@@ -27,7 +27,7 @@ This crate is deliberately narrow, and some requests are already answered by des
 - **Encryption.** Traditional PKWARE ("ZipCrypto") works with no feature flag, and WinZip AES is
   behind `aes-crypto`. ZipCrypto is documented as broken for confidentiality — it exists for
   compatibility, not for protecting data.
-- **New dependencies.** The default build has three direct dependencies and CI enforces that
+- **New dependencies.** The default build has five direct dependencies and CI enforces that
   budget. A request that adds one needs an argument for why it cannot be avoided.
 - **`unsafe`.** The crate is `#![forbid(unsafe_code)]`. A feature that requires it will not be
   accepted.
