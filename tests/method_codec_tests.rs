@@ -63,6 +63,61 @@ fn reads_a_ppmd_entry() {
     check_decoded(SEVEN_ZIP_PPMD, 98);
 }
 
+/// Removing two trailing range-coder bytes still lets the old decoder emit all 29,890 declared
+/// bytes with the original CRC. The PPMd tail validator must refuse that damaged stream.
+#[cfg(feature = "ppmd")]
+#[test]
+fn truncated_ppmd_range_coder_tail_is_rejected() {
+    let original = SEVEN_ZIP_PPMD;
+    let intact = Archive::new(Cursor::new(original.to_vec())).unwrap();
+    let expected_entry = intact.entries()[0].clone();
+    let central = original
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .expect("fixture has a central directory");
+    let name_len = u16::from_le_bytes([original[26], original[27]]) as usize;
+    let extra_len = u16::from_le_bytes([original[28], original[29]]) as usize;
+    let payload_at = 30 + name_len + extra_len;
+    let compressed =
+        u32::from_le_bytes(original[central + 20..central + 24].try_into().unwrap()) as usize;
+    assert_eq!(payload_at + compressed, central);
+
+    let cut = 2usize;
+    let mut bytes = original.to_vec();
+    bytes.drain(central - cut..central);
+    let damaged_central = central - cut;
+    let damaged_size = (compressed - cut) as u32;
+    bytes[18..22].copy_from_slice(&damaged_size.to_le_bytes());
+    bytes[damaged_central + 20..damaged_central + 24].copy_from_slice(&damaged_size.to_le_bytes());
+    let eocd = bytes
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .expect("fixture has an EOCD");
+    let recorded_cd = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+    bytes[eocd + 16..eocd + 20].copy_from_slice(&(recorded_cd - cut as u32).to_le_bytes());
+
+    let mut damaged = Archive::new(Cursor::new(bytes)).expect("truncated fixture still parses");
+    assert_eq!(
+        damaged.entries()[0].uncompressed_size(),
+        expected_entry.uncompressed_size()
+    );
+    assert_eq!(damaged.entries()[0].crc32(), expected_entry.crc32());
+    let error = match damaged.read_entry(0) {
+        Ok(data) => panic!(
+            "truncated PPMd stream was accepted with {} bytes",
+            data.len()
+        ),
+        Err(error) => error,
+    };
+    match error {
+        Error::Io(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("PPMd"), "{error}");
+        }
+        other => panic!("expected a PPMd integrity error, got {other:?}"),
+    }
+}
+
 /// Without the feature, the error must name the method and the feature that would enable it,
 /// rather than returning ciphertext-shaped garbage.
 #[test]

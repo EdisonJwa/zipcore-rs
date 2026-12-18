@@ -67,6 +67,9 @@ Because this crate is pre-1.0, the minor version is where breaking changes land.
   Deflate64 and PPMd entries were rejected even when their feature was enabled. All optional
   decoders now run through the same bounded source abstraction, with real encrypted fixtures for
   methods 9, 12, 14, 93, 95 and 98.
+- **PPMd streams now validate their range-coder tail.** Raised the `ppmd-rust` floor to 1.6 and
+  wrapped its decoder so `is_finished_ok()` rejects a truncated range-coder tail even when it still
+  emits every declared byte and matches the expected CRC-32.
 - **Secret handling tightened.** `ReadOptions` and `WriteOptions` redact passwords from `Debug`,
   implement `Zeroize`, and are zeroised while owned by archives and writers. ZipCrypto keys,
   buffered encrypted payloads and temporary plaintext are scrubbed. AES encryption now occurs in
