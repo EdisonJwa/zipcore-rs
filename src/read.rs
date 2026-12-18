@@ -121,6 +121,48 @@ impl Seek for PlaintextCursor {
     }
 }
 
+/// PPMd decoder that also validates the range-coder tail at end of stream.
+///
+/// A PPMd stream without an end marker can decode every declared byte and match its CRC while still
+/// having a non-zero range-coder code. `ppmd-rust` exposes that check separately because the
+/// caller must read exactly the declared byte count before asking whether the stream finished
+/// cleanly.
+#[cfg(feature = "ppmd")]
+struct PpmdReader<R: Read> {
+    decoder: ppmd_rust::Ppmd8Decoder<R>,
+    finished: bool,
+}
+
+#[cfg(feature = "ppmd")]
+impl<R: Read> PpmdReader<R> {
+    fn new(decoder: ppmd_rust::Ppmd8Decoder<R>) -> Self {
+        Self {
+            decoder,
+            finished: false,
+        }
+    }
+}
+
+#[cfg(feature = "ppmd")]
+impl<R: Read> Read for PpmdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.finished {
+            return Ok(0);
+        }
+        let read = self.decoder.read(buf)?;
+        if read == 0 {
+            if !self.decoder.is_finished_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PPMd stream did not finish cleanly",
+                ));
+            }
+            self.finished = true;
+        }
+        Ok(read)
+    }
+}
+
 /// The incremental inflater, driven with our own buffers.
 ///
 /// Everything is read through this rather than handing the archive to a codec, so a DEFLATE entry
@@ -498,7 +540,7 @@ fn build_codec_from<'a, R: Read + 'a>(
                 ppmd_rust::RestoreMethod::from(restoration),
             )
             .map_err(|error| Error::malformed(format!("PPMd decoder: {error:?}")))?;
-            Ok(Box::new(decoder))
+            Ok(Box::new(PpmdReader::new(decoder)))
         }
         #[cfg(feature = "bzip2")]
         Compression::Bzip2 => {

@@ -44,7 +44,7 @@ getrandom = { version = "0.4", default-features = false, features = ["std"] }
 # which raises this feature's measured MSRV to Rust 1.88.
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"], optional = true }
 deflate64 = { version = "0.1", optional = true }
-ppmd-rust = { version = "1.5", optional = true }
+ppmd-rust = { version = "1.6", optional = true }
 
 [dev-dependencies]
 # Already in the dependency graph; re-declared so integration tests can build fixtures
