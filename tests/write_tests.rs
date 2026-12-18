@@ -707,6 +707,8 @@ fn rewind_after_writing_allows_reading_the_same_cursor() {
 /// stream: the output must be byte-identical to building each archive from scratch.
 #[test]
 fn recycled_compressor_produces_identical_output() {
+    let (date, time) = zipcore_dos_fixture();
+    let options = FileOptions::default().with_dos_timestamp(date, time);
     let build = || {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new())).unwrap();
         for i in 0..50 {
@@ -714,7 +716,7 @@ fn recycled_compressor_produces_identical_output() {
                 .add_file(
                     &format!("f{i}.txt"),
                     b"repeated payload content for compression",
-                    &FileOptions::default(),
+                    &options,
                 )
                 .unwrap();
         }

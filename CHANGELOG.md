@@ -85,6 +85,8 @@ Because this crate is pre-1.0, the minor version is where breaking changes land.
 - Replaced the probabilistic ZipCrypto collision loop with a deterministic 256-value check. The
   fuzz body mirrors now exercise metadata getters, full round trips, comments, timestamps and
   archive comments, and fail loudly on read errors.
+- Pinned deterministic DOS timestamps in the compressor-recycling test so a two-second clock tick
+  cannot make two otherwise identical archives differ.
 - Corrected the crate overview, codec feature hints, dependency counts, compiler floors and
   extraction guarantees across README, `SECURITY.md`, CONTRIBUTING and the issue template.
 
