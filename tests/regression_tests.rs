@@ -425,7 +425,7 @@ fn a_zero_recorded_mode_leaves_the_default_alone() {
 #[test]
 fn mutated_archives_never_panic() {
     // A stand-in for a fuzz target: deterministic mutations of a valid archive, asserting only
-    // that the reader never panics. It may accept, reject or partially read ??never unwind.
+    // that the reader never panics. It may accept, reject or partially read — never unwind.
     let mut b = ZipBuilder::new();
     b.add_deflate("text.txt", &b"hello world ".repeat(60)[..]);
     b.add_stored("bytes.bin", &b"stored content here"[..]);

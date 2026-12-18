@@ -32,8 +32,16 @@ jobs:
             slug: deflate-zlib-rs
           - features: "aes-crypto"
             slug: aes-crypto
+          - features: "lzma"
+            slug: lzma
+          - features: "deflate64"
+            slug: deflate64
+          - features: "ppmd"
+            slug: ppmd
           - features: "zstd,bzip2,deflate-zlib-rs,aes-crypto"
             slug: combined
+          - features: "zstd,bzip2,lzma,deflate64,ppmd,deflate-zlib-rs,aes-crypto"
+            slug: all-features
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -45,9 +53,9 @@ jobs:
       - name: Build and test
         run: |
           if [ -z "${{ matrix.features }}" ]; then
-            cargo test --verbose
+            cargo test --verbose --locked
           else
-            cargo test --verbose --features "${{ matrix.features }}"
+            cargo test --verbose --locked --features "${{ matrix.features }}"
           fi
 
   # The README quotes these numbers, so they are checked rather than assumed.
@@ -58,8 +66,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Measured floors, not aspirations. getrandom 0.4 is an unconditional dependency and
-          # needs 1.85, which sets the floor for every row; deflate64 and aes-crypto add their own.
+          # Measured floors, not aspirations. cap-primitives 4, getrandom 0.4 and zeroize 1.9 set
+          # the 1.85 floor; deflate64 needs 1.87, lzma needs 1.88 through sha2, and aes-crypto
+          # needs 1.89 through aes/ctutils.
           - toolchain: "1.85.1"
             features: ""
             label: "default"
@@ -72,7 +81,7 @@ jobs:
           - toolchain: "1.85.1"
             features: "bzip2"
             label: "bzip2"
-          - toolchain: "1.85.1"
+          - toolchain: "1.88.0"
             features: "lzma"
             label: "lzma"
           - toolchain: "1.85.1"
@@ -90,8 +99,8 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
       - name: Remove the lockfile so resolution runs on the old Cargo
-        # A v4 Cargo.lock is unreadable to cargo 1.70, and the point of this job is that
-        # dependency *resolution* still succeeds on the old toolchain.
+        # Resolve fresh on the old compiler too, so a dependency allowed by the committed lockfile
+        # cannot silently raise the floor through its manifest requirements.
         run: rm -f Cargo.lock
       - name: Build (${{ matrix.label }})
         run: |
@@ -110,7 +119,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   fmt:
     name: rustfmt
@@ -132,13 +141,13 @@ jobs:
       - name: Build docs with warnings denied
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --locked --no-deps --all-features
       - name: Check every README example compiles
         run: python3 scripts/check-readme-examples.py
       - name: Build and run the API example
         # A compile-only check would let a broken example ship; running it proves each section
         # actually works.
-        run: cargo run --example kitchen_sink --features aes-crypto
+        run: cargo run --locked --example kitchen_sink --features aes-crypto
 
   # `#![forbid(unsafe_code)]` is a headline claim; prove it rather than trusting the attribute.
   no-unsafe:
@@ -171,12 +180,30 @@ jobs:
           count=$(cargo tree --edges normal --depth 1 2>/dev/null \
             | tail -n +2 | sed 's/[├└─ ]*//' | sed 's/ v[0-9].*//' | sort -u | wc -l)
           echo "default-build direct dependencies: $count"
-          # The README says three (miniz_oxide, crc32fast, getrandom). A new one should be a
-          # deliberate decision with a README update, not an accident.
-          if [ "$count" -gt 3 ]; then
+          # The README says five (cap-primitives, zeroize, miniz_oxide, crc32fast, getrandom).
+          # A new one should be a deliberate decision with a README update, not an accident.
+          if [ "$count" -gt 5 ]; then
             echo "::error::default build grew to $count dependencies; update the README and this budget deliberately"
             exit 1
           fi
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: audit
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit the crate lockfile
+        run: cargo audit
+      - name: Audit the fuzz lockfile
+        run: cargo audit --file fuzz/Cargo.lock
 
   fuzz-smoke:
     name: fuzz (short run)
@@ -187,12 +214,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: fuzz
+      - name: Check the locked fuzz manifest and targets
+        run: |
+          cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
+          cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
-      - name: Fuzz the reader for 60 seconds
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Build fuzz targets without changing the committed lockfile
+        run: |
+          before=$(git hash-object fuzz/Cargo.lock)
+          cargo fuzz build
+          test "$before" = "$(git hash-object fuzz/Cargo.lock)"
+      - name: Fuzz the reader and round-trip targets for 60 seconds each
         # A time-boxed run, not a proof: it catches gross panics and regressions. Real fuzzing
         # runs longer on a schedule.
-        run: cargo fuzz run read_archive -- -max_total_time=60 -rss_limit_mb=4096
+        run: |
+          before=$(git hash-object fuzz/Cargo.lock)
+          cargo fuzz run read_archive -- -max_total_time=60 -rss_limit_mb=4096
+          cargo fuzz run roundtrip -- -max_total_time=60 -rss_limit_mb=4096
+          test "$before" = "$(git hash-object fuzz/Cargo.lock)"
       - name: Upload any crash artifacts
         if: failure()
         uses: actions/upload-artifact@v7

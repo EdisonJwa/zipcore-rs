@@ -7,9 +7,11 @@ use crate::multivolume::MultiVolumeReader;
 use crate::read::ZipFile;
 use crate::spec::*;
 use crate::util::{le_u16, le_u32, le_u64, read_exact_at, signature_at, SliceReader};
+use cap_primitives::fs as cap_fs;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Default ceiling on decompressed bytes per entry.
 ///
@@ -18,8 +20,14 @@ use std::path::{Path, PathBuf};
 /// spreadsheet, document and archive members are far below this.
 pub const MAX_IN_MEMORY_ENTRY: u64 = 1 << 30;
 
+/// Size of the staging buffer `Archive::read_entry` reads through.
+///
+/// Fixed, so buffering a member costs the same whatever its header claims, and zeroized, because
+/// an encrypted member's plaintext passes through it.
+const READ_CHUNK: usize = 64 * 1024;
+
 /// Knobs controlling how an archive is opened and how strictly it is verified.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReadOptions {
     /// Verify the CRC-32 of every entry that is read through to the end. Default `true`.
     pub verify_crc: bool,
@@ -43,6 +51,25 @@ pub struct ReadOptions {
     /// encryption is supported without any feature flag; WinZip AES needs the `aes-crypto`
     /// feature.
     pub password: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ReadOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOptions")
+            .field("verify_crc", &self.verify_crc)
+            .field("verify_size", &self.verify_size)
+            .field("max_entry_size", &self.max_entry_size)
+            .field("offset_correction", &self.offset_correction)
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for ReadOptions {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+        *self = Self::default();
+    }
 }
 
 impl Default for ReadOptions {
@@ -76,6 +103,7 @@ impl ReadOptions {
 
     /// Supply a password for encrypted entries.
     pub fn with_password(mut self, password: impl Into<Vec<u8>>) -> Self {
+        zeroize::Zeroize::zeroize(&mut self.password);
         self.password = Some(password.into());
         self
     }
@@ -165,8 +193,11 @@ pub struct ExtractReport {
 /// Only the permission bits are restored: honouring setuid or setgid out of an archive is a
 /// privilege-escalation vector. A recorded mode of zero means nothing was recorded, and is
 /// left alone so the umask-derived default stands rather than producing an unreadable file.
+///
+/// Applying the mode to the open file handle, rather than reopening its path, keeps the change
+/// attached to the object this extractor created even if another process swaps the directory entry.
 #[cfg(unix)]
-fn apply_recorded_mode(path: &Path, entry: &Entry) -> Result<()> {
+fn apply_recorded_mode(file: &File, entry: &Entry) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let Some(mode) = entry.unix_mode() else {
@@ -176,14 +207,337 @@ fn apply_recorded_mode(path: &Path, entry: &Entry) -> Result<()> {
     if permissions == 0 {
         return Ok(());
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(permissions)).map_err(Error::Io)
+    file.set_permissions(std::fs::Permissions::from_mode(permissions))
+        .map_err(Error::Io)
 }
 
 #[cfg(not(unix))]
-fn apply_recorded_mode(_path: &Path, _entry: &Entry) -> Result<()> {
+fn apply_recorded_mode(_file: &File, _entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// The directory entries are extracted into, held open for the whole operation.
+///
+/// Every later lookup walks from this handle, so a component swapped for a link between the check
+/// and the write cannot redirect the write outside the tree.
+struct Destination {
+    dir: File,
+    path: PathBuf,
+}
+
+impl Destination {
+    fn open(path: &Path) -> Result<Self> {
+        fs::create_dir_all(path).map_err(Error::Io)?;
+        let dir = cap_fs::open_ambient_dir(path, cap_primitives::ambient_authority())
+            .map_err(Error::Io)?;
+        Ok(Destination {
+            dir,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The path a report entry names, built from the caller's own string so that it compares
+    /// equal to what the caller would compute itself.
+    fn absolute(&self, relative: &Path) -> PathBuf {
+        self.path.join(relative)
+    }
+
+    fn root(&self) -> Result<File> {
+        self.dir.try_clone().map_err(Error::Io)
+    }
+}
+
+/// Whether resolved metadata describes a link or a Windows reparse point.
+///
+/// A junction is a reparse point that `is_symlink` does not report, and it redirects a write
+/// just as effectively as a symlink, so the attribute is checked as well.
+fn is_link(metadata: &cap_fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.is_symlink()
+            || cap_fs::MetadataExt::file_attributes(metadata) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+fn outside_destination(relative: &Path) -> Error {
+    Error::UnsafePath {
+        entry: relative.to_string_lossy().into_owned(),
+        reason: "resolves outside the destination directory",
+    }
+}
+
+/// Split an already-sanitised relative path, rejecting anything that is not an ordinary name.
+fn normal_components(relative: &Path) -> Result<Vec<&OsStr>> {
+    let mut names = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => names.push(name),
+            Component::CurDir => {}
+            _ => return Err(outside_destination(relative)),
+        }
+    }
+    if names.is_empty() {
+        return Err(outside_destination(relative));
+    }
+    Ok(names)
+}
+
+/// Classify the directory named `name` under `parent`.
+///
+/// Returns `true` when a directory is already there and `false` when nothing is. A link is
+/// refused rather than followed, and so is an existing non-directory occupying a path component.
+fn probe_directory(parent: &File, name: &OsStr, relative: &Path) -> Result<bool> {
+    match cap_fs::stat(parent, Path::new(name), cap_fs::FollowSymlinks::No) {
+        Ok(metadata) => {
+            if is_link(&metadata) {
+                return Err(outside_destination(relative));
+            }
+            if metadata.is_dir() {
+                return Ok(true);
+            }
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "`{}` exists and is not a directory",
+                    relative.to_string_lossy()
+                ),
+            )))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+/// Open the directory `name` under `parent`, creating it if it is absent.
+fn open_directory(parent: &File, name: &OsStr, relative: &Path) -> Result<File> {
+    if !probe_directory(parent, name, relative)? {
+        match cap_fs::create_dir(parent, Path::new(name), &cap_fs::DirOptions::new()) {
+            Ok(()) => {}
+            // Another extractor won the race. The directory exists now, which is all that matters.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    let dir = cap_fs::open_dir_nofollow(parent, Path::new(name)).map_err(Error::Io)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attributes = dir.metadata().map_err(Error::Io)?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(outside_destination(relative));
+        }
+    }
+    Ok(dir)
+}
+
+/// Removes a half-written file unless it is disarmed first.
+///
+/// The handle it was written through must already be closed: Windows refuses to delete a file that
+/// still has an open handle.
+struct Cleanup<'a> {
+    parent: &'a File,
+    name: OsString,
+    armed: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = cap_fs::remove_file(self.parent, Path::new(&self.name));
+        }
+    }
+}
+
+/// Where one entry's payload should be written.
+enum Target {
+    /// An existing file the overwrite policy says to leave alone.
+    Skipped(PathBuf),
+    /// A directory, which exists by the time this is returned.
+    Directory { dir: File, path: PathBuf },
+    /// A file to create or replace.
+    File {
+        parent: File,
+        leaf: OsString,
+        path: PathBuf,
+    },
+}
+
+/// Walk the entry's parent components and decide where its payload goes.
+///
+/// Each component is opened relative to the previous directory handle, so nothing can be
+/// reparented between the check and the write. A link found anywhere is refused.
+fn resolve_target(
+    destination: &Destination,
+    entry: &Entry,
+    relative: &Path,
+    overwrite: Overwrite,
+) -> Result<Target> {
+    // Refused before any directory is created: a link record carrying a trailing slash must not
+    // end up materialised as a directory.
+    if entry.is_symlink() {
+        return Err(Error::Unsupported("symbolic link entry"));
+    }
+    let names = normal_components(relative)?;
+    let path = destination.absolute(relative);
+    let Some((leaf, parents)) = names.split_last() else {
+        return Err(outside_destination(relative));
+    };
+
+    let mut current = destination.root()?;
+    let mut walked = PathBuf::new();
+    for &name in parents {
+        walked.push(name);
+        current = open_directory(&current, name, &walked)?;
+    }
+
+    if entry.is_dir() {
+        let dir = open_directory(&current, leaf, relative)?;
+        return Ok(Target::Directory { dir, path });
+    }
+
+    match cap_fs::stat(&current, Path::new(leaf), cap_fs::FollowSymlinks::No) {
+        Ok(metadata) => {
+            if is_link(&metadata) {
+                return Err(outside_destination(relative));
+            }
+            if metadata.is_dir() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("`{}` exists and is a directory", relative.to_string_lossy()),
+                )));
+            }
+            match overwrite {
+                Overwrite::Replace => {}
+                Overwrite::Never => {
+                    return Err(Error::AlreadyExists {
+                        path: path.to_string_lossy().into_owned(),
+                    })
+                }
+                Overwrite::Skip => return Ok(Target::Skipped(path)),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::Io(error)),
+    }
+
+    Ok(Target::File {
+        parent: current,
+        leaf: leaf.to_os_string(),
+        path,
+    })
+}
+
+/// Create a uniquely named file beside the entry's final name and return it with that name.
+///
+/// The name is fixed width and hidden, so it stays inside every filesystem's component limit and
+/// cannot be mistaken for a real entry. It carries no part of the destination name, so an entry
+/// whose own name is near the limit still fits.
+fn create_staging(parent: &File) -> Result<(File, OsString)> {
+    for _ in 0..4 {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|error| {
+            Error::Io(io::Error::other(format!(
+                "cannot draw a temporary file name: {error}"
+            )))
+        })?;
+        let name = OsString::from(format!(".zipcore-{:016x}.part", u64::from_le_bytes(random)));
+        let mut options = cap_fs::OpenOptions::new();
+        options.write(true);
+        options.create_new(true);
+        options._cap_fs_ext_follow(cap_fs::FollowSymlinks::No);
+        match cap_fs::open(parent, Path::new(&name), &options) {
+            Ok(file) => return Ok((file, name)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    Err(Error::Io(io::Error::other(
+        "cannot find an unused temporary file name",
+    )))
+}
+
+/// Create the destination file in place, for `AtomicWrite::Disabled`.
+///
+/// `Overwrite::Never` is enforced as one step with creation, so a file that
+/// appeared after the existence check is refused rather than silently replaced.
+fn open_direct(parent: &File, leaf: &OsStr, overwrite: Overwrite) -> Result<File> {
+    let mut options = cap_fs::OpenOptions::new();
+    options.write(true);
+    match overwrite {
+        Overwrite::Never | Overwrite::Skip => {
+            options.create_new(true);
+        }
+        Overwrite::Replace => {
+            options.create(true);
+            options.truncate(true);
+        }
+    }
+    options._cap_fs_ext_follow(cap_fs::FollowSymlinks::No);
+    cap_fs::open(parent, Path::new(leaf), &options).map_err(Error::Io)
+}
+
+/// Move a fully written staging file onto the entry's final name.
+fn publish(
+    parent: &File,
+    staging: &OsStr,
+    leaf: &OsStr,
+    path: &Path,
+    overwrite: Overwrite,
+) -> Result<()> {
+    let staging = Path::new(staging);
+    let leaf = Path::new(leaf);
+    let result = match overwrite {
+        // A hard link refuses to replace, so `Never` and `Skip` stay atomic even if a file appears
+        // after the initial existence check.
+        Overwrite::Never | Overwrite::Skip => cap_fs::hard_link(parent, staging, parent, leaf),
+        Overwrite::Replace => cap_fs::rename(parent, staging, parent, leaf),
+    };
+    match result {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = cap_fs::remove_file(parent, staging);
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                Error::AlreadyExists {
+                    path: path.to_string_lossy().into_owned(),
+                }
+            } else {
+                Error::Io(error)
+            });
+        }
+    }
+    if matches!(overwrite, Overwrite::Never | Overwrite::Skip) {
+        // The data now lives at the destination. The staging name is a second link to it.
+        let _ = cap_fs::remove_file(parent, staging);
+    }
+    Ok(())
+}
+
+/// Rewrite a per-entry size limit into the aggregate limit when that is what bound.
+///
+/// The source is read under the smaller of the two, so a `SizeLimitExceeded` can mean
+/// either. The caller's total budget is the one worth naming when it is smaller.
+fn budget_limit_error(
+    error: Error,
+    budget: Option<(u64, u64)>,
+    entry_limit: u64,
+    entry: &Entry,
+) -> Error {
+    match (&error, budget) {
+        (Error::SizeLimitExceeded { .. }, Some((remaining, total))) if remaining < entry_limit => {
+            Error::LimitExceeded {
+                detail: format!("reached the {total}-byte limit at `{}`", entry.name()),
+            }
+        }
+        _ => error,
+    }
+}
 /// A `Write` that counts what it forwards and refuses to exceed a budget.
 ///
 /// Extraction limits have to be charged against bytes that were really produced, because a
@@ -202,6 +556,11 @@ struct BudgetedSink<'a, W: Write> {
 
 impl<W: Write> Write for BudgetedSink<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // An empty write produces nothing, so it must succeed even at a spent budget: a
+        // zero-byte entry written exactly at the aggregate limit is still within the limit.
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let allowed = match self.budget {
             Some((remaining, total)) => {
                 if remaining == 0 {
@@ -230,6 +589,9 @@ impl<W: Write> Write for BudgetedSink<'_, W> {
         // `io::copy` prefers `write_all` because it can move a whole buffer at once. The default
         // implementation would loop through `write`, adding a per-chunk bounds check and a
         // `saturating_sub` for every few kilobytes; this does it once.
+        if buf.is_empty() {
+            return Ok(());
+        }
         let allowed = match self.budget {
             Some((remaining, total)) => {
                 if remaining == 0 {
@@ -275,23 +637,6 @@ impl<W: Write> Write for BudgetedSink<'_, W> {
     }
 }
 
-/// A unique temporary name beside `out_path`, used so a partially written entry never occupies
-/// the real path.
-fn temp_sibling(out_path: &Path, index: usize) -> PathBuf {
-    let name = out_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "entry".to_string());
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    out_path.with_file_name(format!(
-        ".{name}.zipcore-{}-{index}-{unique}.part",
-        std::process::id()
-    ))
-}
-
 #[derive(Debug)]
 struct Eocd {
     disk_number: u16,
@@ -314,7 +659,8 @@ pub struct Archive<R: Read + Seek> {
     zip64: bool,
     /// Added to every recorded offset. Non-zero only for archives with prepended data.
     base_offset: i64,
-    options: ReadOptions,
+    options: zeroize::Zeroizing<ReadOptions>,
+    encrypted_input_limit: u64,
     file_len: u64,
     /// Lazily built `name -> first index` map.
     ///
@@ -352,7 +698,7 @@ impl Archive<MultiVolumeReader> {
     /// Open an archive that was split across several volume files.
     ///
     /// The volumes must be given in order. This covers the ordinary split-file convention
-    /// (`.zip.001`, `.zip.002`, ??, which is a plain byte split of one stream; see
+    /// (`.zip.001`, `.zip.002`, …, which is a plain byte split of one stream. See
     /// [`MultiVolumeReader`] for the naming caveat.
     pub fn open_volumes<I, P>(paths: I) -> Result<Self>
     where
@@ -363,15 +709,6 @@ impl Archive<MultiVolumeReader> {
     }
 }
 
-/// Render an entry path relative to the destination, for error messages.
-fn display_entry(out_path: &Path, dest_dir: &Path) -> String {
-    out_path
-        .strip_prefix(dest_dir)
-        .unwrap_or(out_path)
-        .to_string_lossy()
-        .into_owned()
-}
-
 impl<R: Read + Seek> Archive<R> {
     /// Parse an archive from any seekable reader.
     pub fn new(reader: R) -> Result<Self> {
@@ -380,6 +717,7 @@ impl<R: Read + Seek> Archive<R> {
 
     /// Parse an archive with explicit options.
     pub fn new_with_options(mut reader: R, options: ReadOptions) -> Result<Self> {
+        let options = zeroize::Zeroizing::new(options);
         let file_len = crate::util::stream_len(&mut reader)?;
         let (eocd, eocd_offset) = find_eocd(&mut reader, file_len)?;
 
@@ -443,7 +781,7 @@ impl<R: Read + Seek> Archive<R> {
                 effective_cd_offset = derived_cd_offset;
                 // Both values come from the archive, so the difference is not guaranteed to fit
                 // in an i64. Do the subtraction in i128 and refuse anything out of range rather
-                // than overflowing ??this is reachable with a forged ZIP64 EOCD.
+                // than overflowing — this is reachable with a forged ZIP64 EOCD.
                 base_offset = i64::try_from(derived_cd_offset as i128 - cd_offset as i128)
                     .map_err(|_| Error::malformed("offset correction out of range"))?;
             } else {
@@ -463,6 +801,7 @@ impl<R: Read + Seek> Archive<R> {
             zip64,
             base_offset,
             options,
+            encrypted_input_limit: MAX_IN_MEMORY_ENTRY,
             file_len,
             name_index: std::cell::OnceCell::new(),
             cd_offset: effective_cd_offset,
@@ -525,9 +864,18 @@ impl<R: Read + Seek> Archive<R> {
         self.entries.iter().map(|e| e.name.as_str())
     }
 
+    /// Set the global limit on compressed bytes buffered for an encrypted member.
+    ///
+    /// The default is 1 GiB, even with [`ReadOptions::unlimited`]. When an entry is opened with a
+    /// tighter output allowance, the effective input bound is also limited to that allowance plus
+    /// bounded compression overhead, so a small output budget cannot trigger a huge decrypt buffer.
+    pub fn set_encrypted_input_limit(&mut self, bytes: u64) {
+        self.encrypted_input_limit = bytes;
+    }
+
     /// Open the entry at `index` for streaming reads.
     pub fn by_index(&mut self, index: usize) -> Result<ZipFile<'_, R>> {
-        self.by_index_with(index, self.options.clone())
+        self.by_index_with(index, self.options.max_entry_size)
     }
 
     /// Open the entry called `name` for streaming reads.
@@ -550,7 +898,7 @@ impl<R: Read + Seek> Archive<R> {
     /// compression method this crate cannot decode, and for encrypted entries, whose bytes are
     /// never inspected.
     ///
-    /// Nothing is verified ??no CRC-32 and no size check ??because the bytes are not interpreted.
+    /// Nothing is verified — no CRC-32 and no size check — because the bytes are not interpreted.
     pub fn raw_reader(&mut self, index: usize) -> Result<RawEntryReader<'_, R>> {
         let entry = match self.entries.get(index) {
             Some(entry) => entry.clone(),
@@ -571,7 +919,11 @@ impl<R: Read + Seek> Archive<R> {
         })
     }
 
-    fn by_index_with(&mut self, index: usize, options: ReadOptions) -> Result<ZipFile<'_, R>> {
+    fn by_index_with(
+        &mut self,
+        index: usize,
+        max_entry_size: Option<u64>,
+    ) -> Result<ZipFile<'_, R>> {
         let entry = match self.entries.get(index) {
             Some(e) => e.clone(),
             None => {
@@ -585,7 +937,7 @@ impl<R: Read + Seek> Archive<R> {
         if entry.is_encrypted() {
             // Without a password there is nothing we can do; report it clearly rather than
             // letting the codec fail on ciphertext.
-            if options.password.is_none() {
+            if self.options.password.is_none() {
                 return Err(Error::Encrypted { entry: entry.name });
             }
         } else if !entry.compression().is_supported() {
@@ -614,7 +966,32 @@ impl<R: Read + Seek> Archive<R> {
 
         let data_start = self.payload_extent(&entry)?;
 
-        ZipFile::new(&mut self.reader, entry, data_start, options)
+        // Passwords stay in the archive's guarded options. No per-member key copies.
+        let options = ReadOptions {
+            verify_crc: self.options.verify_crc,
+            verify_size: self.options.verify_size,
+            offset_correction: self.options.offset_correction,
+            max_entry_size,
+            password: None,
+        };
+        // The configured input ceiling is global. When a caller supplies a tighter output
+        // allowance, do not let an encrypted member buffer far beyond it. Compression formats can
+        // expand slightly, so retain a fixed slack plus 6.25% for headers and incompressible blocks.
+        let encrypted_input_limit = match max_entry_size {
+            Some(limit) => {
+                let derived = limit.saturating_add((limit / 16).max(64 * 1024));
+                self.encrypted_input_limit.min(derived)
+            }
+            None => self.encrypted_input_limit,
+        };
+        ZipFile::new(
+            &mut self.reader,
+            entry,
+            data_start,
+            options,
+            self.options.password.as_deref(),
+            encrypted_input_limit,
+        )
     }
 
     /// Read an entire entry into memory.
@@ -622,30 +999,39 @@ impl<R: Read + Seek> Archive<R> {
     /// Applies [`MAX_IN_MEMORY_ENTRY`] when no explicit limit is configured, and never
     /// pre-allocates from the declared size.
     pub fn read_entry(&mut self, index: usize) -> Result<Vec<u8>> {
-        let mut options = self.options.clone();
-        if options.max_entry_size.is_none() {
-            options.max_entry_size = Some(MAX_IN_MEMORY_ENTRY);
-        }
+        let limit = self.options.max_entry_size.unwrap_or(MAX_IN_MEMORY_ENTRY);
         if let Some(entry) = self.entries.get(index) {
-            if let Some(limit) = options.max_entry_size {
-                if entry.uncompressed_size > limit {
-                    return Err(Error::SizeLimitExceeded {
-                        entry: entry.name.clone(),
-                        limit,
-                    });
-                }
+            if entry.uncompressed_size > limit {
+                return Err(Error::SizeLimitExceeded {
+                    entry: entry.name.clone(),
+                    limit,
+                });
             }
         }
-
-        let mut file = self.by_index_with(index, options)?;
-        // Grow on demand rather than trusting the declared size.
-        let hint = file.entry().uncompressed_size().min(1 << 20) as usize;
-        let mut out = Vec::with_capacity(hint);
-        if let Err(io_error) = std::io::copy(&mut file, &mut out) {
-            // Prefer the structured terminal failure over the flattened io::Error.
-            return Err(file.take_terminal_error().unwrap_or(Error::Io(io_error)));
+        let mut file = self.by_index_with(index, Some(limit))?;
+        // Every byte is read through a fixed, self-scrubbing buffer and copied into `out` as it
+        // arrives, so a header that claims a huge size costs a huge *hint* and nothing more.
+        let mut chunk = zeroize::Zeroizing::new(vec![0u8; READ_CHUNK]);
+        let mut out = zeroize::Zeroizing::new(Vec::new());
+        loop {
+            let n = match file.read(&mut chunk[..]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // Prefer the structured terminal failure over the flattened io::Error.
+                Err(io_error) => {
+                    return Err(file.take_terminal_error().unwrap_or(Error::Io(io_error)))
+                }
+            };
+            out.try_reserve(n).map_err(|_| Error::LimitExceeded {
+                detail: format!(
+                    "cannot allocate {} bytes for `{}`",
+                    out.len().saturating_add(n),
+                    file.entry().name()
+                ),
+            })?;
+            out.extend_from_slice(&chunk[..n]);
         }
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 
     /// Extract one entry below `dest_dir`, creating parent directories as needed.
@@ -661,75 +1047,91 @@ impl<R: Read + Seek> Archive<R> {
     /// On Unix the recorded permission bits are restored after the contents are written,
     /// masked to `0o777` so an archive cannot install a setuid binary.
     pub fn extract_entry(&mut self, index: usize, dest_dir: &Path) -> Result<PathBuf> {
-        self.extract_entry_with_budget(index, dest_dir, None, None, AtomicWrite::Enabled)
-            .map(|(path, _)| path)
+        // Checked before the destination is opened, so a bad index creates nothing.
+        if index >= self.entries.len() {
+            return Err(Error::IndexOutOfRange {
+                index,
+                len: self.entries.len(),
+            });
+        }
+        let destination = Destination::open(dest_dir)?;
+        let entry = self.entries[index].clone();
+        let relative = entry.safe_path()?;
+        let target = resolve_target(&destination, &entry, &relative, Overwrite::Replace)?;
+        let (path, _) = self.write_target(
+            &entry,
+            target,
+            index,
+            None,
+            Overwrite::Replace,
+            AtomicWrite::Enabled,
+        )?;
+        Ok(path)
     }
 
-    /// The shared extraction body. `budget` caps how many bytes may be written; the returned
-    /// count is what was actually written, never the size the archive declared.
-    fn extract_entry_with_budget(
+    /// Write one entry's payload where [`resolve_target`] decided it belongs.
+    fn write_target(
         &mut self,
+        entry: &Entry,
+        target: Target,
         index: usize,
-        dest_dir: &Path,
         budget: Option<(u64, u64)>,
-        canonical_root: Option<&Path>,
+        overwrite: Overwrite,
         atomic: AtomicWrite,
     ) -> Result<(PathBuf, u64)> {
-        let entry = match self.entries.get(index) {
-            Some(e) => e.clone(),
-            None => {
-                return Err(Error::IndexOutOfRange {
-                    index,
-                    len: self.entries.len(),
-                })
+        match target {
+            Target::Skipped(path) => Ok((path, 0)),
+            Target::Directory { dir, path } => {
+                apply_recorded_mode(&dir, entry)?;
+                Ok((path, 0))
             }
+            Target::File { parent, leaf, path } => self.write_file(
+                &parent, &leaf, &path, entry, index, budget, overwrite, atomic,
+            ),
+        }
+    }
+
+    /// Stream one file entry into `parent` and return the path and bytes written.
+    #[allow(clippy::too_many_arguments)]
+    fn write_file(
+        &mut self,
+        parent: &File,
+        leaf: &OsStr,
+        path: &Path,
+        entry: &Entry,
+        index: usize,
+        budget: Option<(u64, u64)>,
+        overwrite: Overwrite,
+        atomic: AtomicWrite,
+    ) -> Result<(PathBuf, u64)> {
+        let entry_limit = self.options.max_entry_size.unwrap_or(MAX_IN_MEMORY_ENTRY);
+        // The read is capped by whichever ceiling is lower, so the source never produces a byte
+        // that the aggregate budget would refuse anyway.
+        let read_limit = match budget {
+            Some((remaining, _)) => remaining.min(entry_limit),
+            None => entry_limit,
         };
-        let relative = entry.safe_path()?;
-        let out_path = dest_dir.join(&relative);
-
-        // A symlink entry is refused before the directory check: a name ending in `/` that also
-        // carries S_IFLNK would otherwise be created as a directory, which is not what the
-        // archive asked for and contradicts the guarantee that links are never materialised.
-        if entry.is_symlink() {
-            return Err(Error::Unsupported("symbolic link entry"));
-        }
-        if entry.is_dir() {
-            let guarded = match canonical_root {
-                Some(root) => self.guard_containment_against(root, dest_dir, &out_path)?,
-                None => self.guard_containment(dest_dir, &out_path)?,
-            };
-            fs::create_dir_all(&guarded).map_err(Error::Io)?;
-            apply_recorded_mode(&guarded, &entry)?;
-            return Ok((guarded, 0));
-        }
-
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(Error::Io)?;
-        }
-        // Re-check after the directories exist: a component may have been a pre-existing
-        // junction or symlink pointing outside the destination.
-        let out_path = match canonical_root {
-            Some(root) => self.guard_containment_against(root, dest_dir, &out_path)?,
-            None => self.guard_containment(dest_dir, &out_path)?,
+        // Opened before any file is created: an entry this build cannot decode must not leave
+        // an empty file behind.
+        let mut source = match self.by_index_with(index, Some(read_limit)) {
+            Ok(source) => source,
+            Err(error) => return Err(budget_limit_error(error, budget, entry_limit, entry)),
         };
 
-        let mut options = self.options.clone();
-        if options.max_entry_size.is_none() {
-            options.max_entry_size = Some(MAX_IN_MEMORY_ENTRY);
-        }
-        let mut source = self.by_index_with(index, options)?;
-
-        // Atomic mode writes beside the destination and renames on success, so a failed entry
-        // leaves nothing that looks like a complete file. Direct mode skips the rename, which is
-        // most of the per-entry cost on Windows.
-        let (temp_path, final_path) = match atomic {
-            AtomicWrite::Enabled => {
-                let temp = temp_sibling(&out_path, index);
-                (Some(temp.clone()), temp)
-            }
-            AtomicWrite::Disabled => (None, out_path.clone()),
+        let staging = matches!(atomic, AtomicWrite::Enabled);
+        let (mut sink, write_name) = if staging {
+            let (file, name) = create_staging(parent)?;
+            (file, name)
+        } else {
+            (open_direct(parent, leaf, overwrite)?, leaf.to_os_string())
         };
-        let mut sink = File::create(&final_path).map_err(Error::Io)?;
+        // Armed before a byte is written, so a failure removes the partial output.
+        let mut cleanup = Cleanup {
+            parent,
+            name: write_name.clone(),
+            armed: true,
+        };
+
         let mut writer = BudgetedSink {
             inner: &mut sink,
             written: 0,
@@ -738,97 +1140,42 @@ impl<R: Read + Seek> Archive<R> {
             limit_hit: None,
         };
         // Streamed, so a large member never lands in memory.
-        let copy_result = std::io::copy(&mut source, &mut writer);
+        let copy_result = io::copy(&mut source, &mut writer);
         let written = writer.written;
         let limit_hit = writer.limit_hit;
-        let flushed = sink.flush();
-        drop(sink);
+        drop(writer);
+        let flush_result = sink.flush();
 
-        if let Err(io_error) = copy_result {
-            let _ = fs::remove_file(&final_path);
-            // The budget, not the archive, may be what stopped us; report that precisely.
-            if let Some(limit) = limit_hit {
-                return Err(Error::LimitExceeded {
-                    detail: format!("reached the {limit}-byte limit at `{}`", entry.name()),
-                });
-            }
-            return Err(source.take_terminal_error().unwrap_or(Error::Io(io_error)));
-        }
-        if let Err(error) = flushed {
-            let _ = fs::remove_file(&final_path);
-            return Err(Error::Io(error));
-        }
-        // Verification runs at end of stream, so an error here means the payload is bad.
-        if let Err(error) = source.verify_to_end() {
-            let _ = fs::remove_file(&final_path);
-            return Err(error);
-        }
+        let outcome = match copy_result {
+            Ok(_) => flush_result.map_err(Error::Io).and_then(|()| {
+                // Verification runs at end of stream, so an error here means the payload is bad.
+                source
+                    .verify_to_end()
+                    .map_err(|error| budget_limit_error(error, budget, entry_limit, entry))
+            }),
+            Err(io_error) => Err(match limit_hit {
+                Some(total) => Error::LimitExceeded {
+                    detail: format!("reached the {total}-byte limit at `{}`", entry.name()),
+                },
+                None => budget_limit_error(
+                    source.take_terminal_error().unwrap_or(Error::Io(io_error)),
+                    budget,
+                    entry_limit,
+                    entry,
+                ),
+            }),
+        };
+        let outcome = outcome.and_then(|()| apply_recorded_mode(&sink, entry));
+        // Closed before any cleanup runs: Windows refuses to unlink an open file.
+        drop(sink);
+        outcome?;
         drop(source);
 
-        // Only the atomic path renames; the direct path already wrote to its final name.
-        if let Some(temp_path) = &temp_path {
-            if let Err(error) = fs::rename(temp_path, &out_path) {
-                let _ = fs::remove_file(temp_path);
-                return Err(Error::Io(error));
-            }
+        if staging {
+            publish(parent, &write_name, leaf, path, overwrite)?;
         }
-        apply_recorded_mode(&out_path, &entry)?;
-        Ok((out_path, written))
-    }
-
-    /// Refuse a destination path that escapes `dest_dir` once the filesystem has resolved it.
-    ///
-    /// Name sanitisation cannot see a pre-existing junction or symlink inside the destination,
-    /// so paths are canonicalised and compared against the canonical destination root.
-    fn guard_containment(&self, dest_dir: &Path, out_path: &Path) -> Result<PathBuf> {
-        let root = match fs::canonicalize(dest_dir) {
-            Ok(root) => root,
-            // Nothing exists yet: the caller is about to create it, and no reparenting can have
-            // happened, so the join is safely inside.
-            Err(_) => return Ok(out_path.to_path_buf()),
-        };
-        self.guard_containment_against(&root, dest_dir, out_path)
-    }
-
-    /// `guard_containment` with an already-canonicalised destination root.
-    ///
-    /// Extracting many entries canonicalises the same directory once per entry otherwise, which
-    /// showed up as a measurable share of extraction time.
-    fn guard_containment_against(
-        &self,
-        root: &Path,
-        dest_dir: &Path,
-        out_path: &Path,
-    ) -> Result<PathBuf> {
-        let parent = match out_path.parent() {
-            Some(parent) => parent,
-            None => return Ok(out_path.to_path_buf()),
-        };
-        // A pre-existing *file* symlink at the destination is followed by `File::create`, which
-        // would write through it to wherever it points. Canonicalising the final path catches
-        // that; the parent check below does not, because the parent is still inside the tree.
-        // `canonicalize` fails when the target does not exist, which is the ordinary case.
-        if let Ok(resolved) = fs::canonicalize(out_path) {
-            if !resolved.starts_with(root) {
-                return Err(Error::UnsafePath {
-                    entry: display_entry(out_path, dest_dir),
-                    reason: "resolves outside the destination directory",
-                });
-            }
-        }
-        let resolved = match fs::canonicalize(parent) {
-            Ok(resolved) => resolved,
-            // The parent does not exist yet; `create_dir_all` will create it under a path that
-            // has already been checked, so nothing can redirect it.
-            Err(_) => return Ok(out_path.to_path_buf()),
-        };
-        if !resolved.starts_with(root) {
-            return Err(Error::UnsafePath {
-                entry: display_entry(out_path, dest_dir),
-                reason: "resolves outside the destination directory",
-            });
-        }
-        Ok(out_path.to_path_buf())
+        cleanup.armed = false;
+        Ok((path.to_path_buf(), written))
     }
 
     /// Extract every entry below `dest_dir`.
@@ -843,15 +1190,15 @@ impl<R: Read + Seek> Archive<R> {
     /// Extract every entry below `dest_dir`, stopping if `limits` are exceeded.
     ///
     /// Limits are enforced against the bytes actually written, not against the sizes the
-    /// archive declares ??a header that understates its size cannot buy extra budget.
+    /// archive declares, so a header that understates its size cannot buy extra budget.
     pub fn extract_all_with_limits(
         &mut self,
         dest_dir: &Path,
         limits: &ExtractLimits,
     ) -> Result<ExtractReport> {
+        // Held open for the whole run, so every lookup is relative to this handle.
+        let destination = Destination::open(dest_dir)?;
         let mut report = ExtractReport::default();
-        // Canonicalise the destination once: doing it per entry was measurable.
-        let canonical_root = fs::canonicalize(dest_dir).ok();
         for index in 0..self.entries.len() {
             let entry = self.entries[index].clone();
             if entry.is_symlink() {
@@ -865,40 +1212,22 @@ impl<R: Read + Seek> Archive<R> {
                     });
                 }
             }
+            let relative = entry.safe_path()?;
+            let target = resolve_target(&destination, &entry, &relative, limits.overwrite)?;
+            if let Target::Skipped(path) = target {
+                report.skipped_existing.push(path);
+                continue;
+            }
             // How many more bytes this entry may write before the total limit is reached.
             let budget = limits
                 .max_total_bytes
                 .map(|max| (max.saturating_sub(report.total_bytes), max));
-            if matches!(budget, Some((0, _))) {
-                return Err(Error::LimitExceeded {
-                    detail: format!(
-                        "reached the {}-byte limit at `{}`",
-                        limits.max_total_bytes.unwrap_or(0),
-                        entry.name()
-                    ),
-                });
-            }
-            // Apply the overwrite policy before doing any work for this entry.
-            let target = dest_dir.join(entry.safe_path()?);
-            if !entry.is_dir() && target.symlink_metadata().is_ok() {
-                match limits.overwrite {
-                    Overwrite::Replace => {}
-                    Overwrite::Never => {
-                        return Err(Error::AlreadyExists {
-                            path: target.to_string_lossy().into_owned(),
-                        })
-                    }
-                    Overwrite::Skip => {
-                        report.skipped_existing.push(target);
-                        continue;
-                    }
-                }
-            }
-            let (path, written) = self.extract_entry_with_budget(
+            let (path, written) = self.write_target(
+                &entry,
+                target,
                 index,
-                dest_dir,
                 budget,
-                canonical_root.as_deref(),
+                limits.overwrite,
                 limits.atomic_write,
             )?;
             report.total_bytes = report.total_bytes.saturating_add(written);
@@ -942,7 +1271,11 @@ impl<R: Read + Seek> Archive<R> {
         self.reader
     }
 
-    fn absolute_offset(&self, recorded: u64) -> Result<u64> {
+    pub(crate) fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub(crate) fn absolute_offset(&self, recorded: u64) -> Result<u64> {
         if recorded > self.file_len {
             return Err(Error::malformed("entry offset past end of file"));
         }
@@ -1198,6 +1531,7 @@ fn parse_central_entry(
         external_attrs,
         version_made_by,
         comment,
+        comment_raw: comment_raw.to_vec(),
         unix_mtime,
         aes,
     })

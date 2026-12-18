@@ -1,4 +1,4 @@
-﻿#![no_main]
+#![no_main]
 
 //! Feed arbitrary bytes to the archive reader.
 //!
@@ -13,9 +13,9 @@ use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
 use zipcore::Archive;
 
-fuzz_target!(|data: &[u8]| {
+fn body(data: &[u8]) {
     // Parse. Most inputs fail here, which is the point: the parser must reject them cleanly.
-    let Ok(mut archive) = Archive::new(Cursor::new(data.to_vec())) else {
+    let Ok(mut archive) = Archive::new(Cursor::new(data)) else {
         return;
     };
 
@@ -23,13 +23,21 @@ fuzz_target!(|data: &[u8]| {
     // hold nonsense that a getter must not choke on.
     for entry in archive.entries() {
         let _ = entry.name();
+        let _ = entry.name_raw();
         let _ = entry.uncompressed_size();
         let _ = entry.compressed_size();
         let _ = entry.crc32();
         let _ = entry.dos_timestamp();
         let _ = entry.unix_mtime();
         let _ = entry.method();
+        let _ = entry.compression();
+        let _ = entry.flags();
+        let _ = entry.external_attrs();
+        let _ = entry.version_made_by();
+        let _ = entry.comment();
         let _ = entry.is_encrypted();
+        let _ = entry.is_aes();
+        let _ = entry.has_data_descriptor();
         let _ = entry.is_dir();
         let _ = entry.is_symlink();
         let _ = entry.unix_mode();
@@ -49,4 +57,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = file.take_terminal_error();
         }
     }
+}
+
+fuzz_target!(|data: &[u8]| {
+    body(data);
 });

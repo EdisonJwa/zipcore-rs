@@ -174,7 +174,7 @@ fn api3_limits_cap_total_bytes_across_entries() {
 
 #[test]
 fn api4_extended_timestamp_is_written_and_read_back_to_the_second() {
-    // 2024-02-29 12:34:57 UTC ??an odd second that DOS cannot represent.
+    // 2024-02-29 12:34:57 UTC — an odd second that DOS cannot represent.
     let unix = 1_709_210_097u32; // 2024-02-29T12:34:57Z
     let opts = FileOptions::default().with_unix_mtime(Some(unix as u64));
     let mut w = ZipWriter::new(Cursor::new(Vec::new())).unwrap();

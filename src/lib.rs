@@ -1,29 +1,36 @@
 #![forbid(unsafe_code)]
-//! A from-scratch, read-only ZIP archive reader.
+//! A from-scratch ZIP archive reader and writer.
 //!
-//! `zipcore` parses the ZIP container itself ??end of central directory record, ZIP64 records,
-//! central directory, local file headers and data descriptors ??and decompresses **Stored** and
-//! **Deflate** members in a streaming fashion. It exists because upstreaming a container parser
-//! you control beats inheriting one you cannot.
+//! `zipcore` implements the ZIP container itself — end of central directory record, ZIP64 records,
+//! central directory, local file headers and data descriptors — and reads and writes it without
+//! delegating to another ZIP implementation. It exists because upstreaming a container parser you
+//! control beats inheriting one you cannot.
 //!
 //! # Scope
 //!
 //! Implemented:
 //!
-//! * Stored (method 0) and Deflate (method 8) members, i.e. everything used by `.xlsx`, `.ods`,
-//!   `.docx`, `.epub`, `.jar` and ordinary archives.
-//! * ZIP64 sizes, offsets and entry counts.
-//! * Streaming reads from any `Read + Seek` source, so a member never has to be held in memory.
+//! * Reading and writing Stored (method 0) and Deflate (method 8) members, i.e. everything used by
+//!   `.xlsx`, `.ods`, `.docx`, `.epub`, `.jar` and ordinary archives.
+//! * Opt-in decoding of Deflate64 (9), Bzip2 (12), LZMA (14), Zstandard (93), XZ (95) and PPMd
+//!   (98) through the `deflate64`, `bzip2`, `lzma`, `zstd` and `ppmd` features, plus
+//!   Zstandard encoding under `zstd`.
+//! * ZIP64 sizes, offsets and entry counts, on both the read and the write path.
+//! * Streaming reads from any `Read + Seek` source, seekable writes through [`ZipWriter`], and
+//!   forward-only writes through [`stream::ZipStreamWriter`], so a member never has to be held in
+//!   memory.
 //! * CRC-32 and declared-size verification.
 //! * CP437 and UTF-8 entry name decoding, per general-purpose flag bit 11.
 //! * Archives with a prepended self-extractor stub, via offset correction.
+//! * Split volumes (`.zip.001`, `.zip.002`, …).
 //!
 //! Deliberately not implemented, and reported as an error rather than guessed at:
 //!
-//! * LZMA/XZ, PPMd and Deflate64.
-//! * Bzip2 and Zstd in a build without their feature.
+//! * Encoding of Bzip2, LZMA, XZ, Deflate64 and PPMd. They are decode-only, because the archives
+//!   that use them were written by other tools.
+//! * A decode-only method whose feature is not enabled in this build.
 //! * The legacy shrink/implode/reduce methods.
-//! * Multi-disk (spanned) archives.
+//! * True multi-disk spans, where one member's data crosses disks.
 //!
 //! Encryption *is* supported: traditional PKWARE always, and WinZip AES behind the `aes-crypto`
 //! feature. See [`ReadOptions::password`] and [`Encryption`].
@@ -55,18 +62,20 @@
 //!
 //! This crate treats archives as untrusted:
 //!
-//! * No allocation is ever sized from a value in the archive. `Vec::with_capacity` is only
-//!   ever called with a bounded hint, so a forged 64-bit size cannot cause an allocation
-//!   failure. Set [`ReadOptions::max_entry_size`] to cap decompression outright.
+//! * Allocation sizes are bounded independently of the archive. Pre-sizing uses capped hints,
+//!   encrypted input grows with `try_reserve` against a configured ceiling, buffered entry reads
+//!   grow fallibly in fixed chunks, and decompression output is capped before release. Set
+//!   [`ReadOptions::max_entry_size`] to cap decompression outright.
 //! * Every length field is range-checked with `checked_add` before use, and every offset is
 //!   validated in wider arithmetic, so a malformed or forged record returns [`Error::Malformed`]
 //!   instead of panicking. The crate is `#![forbid(unsafe_code)]`.
 //! * Entry names are only converted to filesystem paths through [`Entry::safe_path`], which
 //!   rejects absolute paths, drive-qualified paths, `..` traversal, alternate data streams and
-//!   Windows device names ??including the trailing-space and trailing-dot spellings that Win32
+//!   Windows device names — including the trailing-space and trailing-dot spellings that Win32
 //!   collapses onto them. Extracting a symbolic link entry is refused rather than followed.
-//! * Extraction canonicalises the destination and refuses a write whose parent resolves outside
-//!   it, so a pre-existing junction or symlink inside the destination cannot redirect a member.
+//! * Extraction opens each directory and resolves every later component relative to that handle,
+//!   refusing a symlink or Windows reparse point at any level. A pre-existing junction or symlink
+//!   inside the destination therefore cannot redirect a member outside it.
 //! * A structural inconsistency (declared size, CRC-32 or a bad signature) is an error, so
 //!   corrupt data is never returned as if it were valid.
 //!

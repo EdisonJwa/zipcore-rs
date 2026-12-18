@@ -466,9 +466,22 @@ fn more_than_65535_entries_produces_a_zip64_end_of_central_directory() {
         "locator"
     );
 
-    let archive = open(buf);
+    // Appending must keep the ZIP64 trailer aligned to the end of the old file instead of
+    // growing by another 76-byte trailer on every call.
+    let original_len = buf.len();
+    let mut appended =
+        ZipWriter::new_append(Cursor::new(buf.clone()), Cursor::new(buf.clone())).unwrap();
+    appended
+        .add_file("extra", b"x", &FileOptions::stored())
+        .unwrap();
+    let after = appended.finish().unwrap().into_inner();
+    // One 36-byte local record plus one 51-byte central record.
+    assert_eq!(after.len(), original_len + 87);
+
+    let mut archive = open(after);
     assert!(archive.is_zip64());
-    assert_eq!(archive.len(), 70_000);
+    assert_eq!(archive.len(), 70_001);
+    assert_eq!(archive.read_entry(70_000).unwrap(), b"x");
 }
 
 #[test]

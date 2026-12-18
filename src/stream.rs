@@ -23,12 +23,11 @@ use std::io::Write;
 use crate::entry::Compression;
 use crate::error::{Error, Result};
 use crate::spec::{
-    DATA_DESCRIPTOR_SIG, FLAG_DATA_DESCRIPTOR, FLAG_UTF8, LOCAL_FILE_HEADER_SIG, METHOD_DEFLATE,
-    METHOD_STORED,
+    FLAG_DATA_DESCRIPTOR, FLAG_UTF8, LOCAL_FILE_HEADER_SIG, METHOD_DEFLATE, METHOD_STORED,
 };
 use crate::write::{
-    check_name_len, new_deflate_encoder, write_archive_trailer, CentralRecord, Encoder,
-    FileOptions, WriteOptions, OUT_BUF_SIZE,
+    append_metadata, check_name_len, data_descriptor, needs_zip64, new_deflate_encoder,
+    write_archive_trailer, CentralRecord, Encoder, FileOptions, WriteOptions, OUT_BUF_SIZE,
 };
 use crate::{dos, spec};
 
@@ -47,7 +46,8 @@ use crate::{dos, spec};
 /// ```
 pub struct ZipStreamWriter<W: Write> {
     sink: W,
-    options: WriteOptions,
+    options: zeroize::Zeroizing<WriteOptions>,
+    failure: Option<String>,
     records: Vec<CentralRecord>,
     /// Bytes written so far, tracked so entry offsets need no `seek`.
     position: u64,
@@ -68,6 +68,8 @@ impl<W: Write> std::fmt::Debug for ZipStreamWriter<W> {
 /// State for the entry currently being written.
 struct Pending {
     encoded_name: Vec<u8>,
+    comment: Vec<u8>,
+    unix_mtime: Option<u64>,
     flags: u16,
     method: u16,
     dos_date: u16,
@@ -89,6 +91,7 @@ impl<W: Write> ZipStreamWriter<W> {
 
     /// Start an archive with explicit options.
     pub fn new_with_options(sink: W, options: WriteOptions) -> Result<Self> {
+        let options = zeroize::Zeroizing::new(options);
         if options.password.is_some() {
             return Err(Error::malformed(
                 "the streaming writer cannot encrypt: a data descriptor is written after the \
@@ -103,6 +106,7 @@ impl<W: Write> ZipStreamWriter<W> {
             position: 0,
             current: None,
             finished: false,
+            failure: None,
         })
     }
 
@@ -139,15 +143,36 @@ impl<W: Write> ZipStreamWriter<W> {
 
     /// Finish the archive, returning the sink.
     pub fn finish(mut self) -> Result<W> {
-        self.finish_inner()?;
-        self.sink.flush().map_err(Error::Io)?;
+        self.finish_ref()?;
         Ok(self.sink)
     }
 
     /// Finish the archive, leaving the sink borrowed.
     pub fn finish_ref(&mut self) -> Result<()> {
-        self.finish_inner()?;
-        self.sink.flush().map_err(Error::Io)
+        self.checked(|s| {
+            s.end_entry_inner()?;
+            s.finish_inner()?;
+            s.sink.flush().map_err(Error::Io)
+        })
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if let Some(detail) = &self.failure {
+            return Err(Error::WriterFailed {
+                detail: detail.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    // Once an encoder advances or any bytes reach the sink, a retry is unsafe.
+    fn checked(&mut self, op: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.ensure_usable()?;
+        let result = op(self);
+        if let Err(error) = &result {
+            self.failure = Some(error.to_string());
+        }
+        result
     }
 
     fn finish_inner(&mut self) -> Result<()> {
@@ -167,6 +192,7 @@ impl<W: Write> ZipStreamWriter<W> {
 
     /// Emit a local header with flag bit 3 set and the sizes deferred to the descriptor.
     fn begin_entry(&mut self, name: &str, options: &FileOptions) -> Result<()> {
+        self.ensure_usable()?;
         if self.finished {
             return Err(Error::WriterFailed {
                 detail: "the archive has already been finished".to_string(),
@@ -183,13 +209,29 @@ impl<W: Write> ZipStreamWriter<W> {
             ));
         }
 
+        if !self.options.allow_unsafe_names {
+            crate::path::safe_archive_name(name).map_err(|reason| Error::UnsafePath {
+                entry: name.to_owned(),
+                reason,
+            })?;
+        }
+        let comment = options
+            .comment
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec();
+        if comment.len() > u16::MAX as usize {
+            return Err(Error::malformed("entry comment too long"));
+        }
         let encoded_name = name.as_bytes().to_vec();
         if encoded_name.is_empty() {
             return Err(Error::malformed("entry name must not be empty"));
         }
         check_name_len(&encoded_name)?;
 
-        let method = match options.compression {
+        let (compression, level) = self.options.settings(options);
+        let method = match compression {
             Compression::Stored => METHOD_STORED,
             Compression::Deflate => METHOD_DEFLATE,
             other => {
@@ -201,7 +243,7 @@ impl<W: Write> ZipStreamWriter<W> {
         };
 
         let mut flags = FLAG_DATA_DESCRIPTOR;
-        if !encoded_name.is_ascii() {
+        if !encoded_name.is_ascii() || !comment.is_ascii() {
             flags |= FLAG_UTF8;
         }
 
@@ -212,7 +254,8 @@ impl<W: Write> ZipStreamWriter<W> {
 
         let mut header = Vec::with_capacity(30 + encoded_name.len());
         header.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
-        header.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        let version: u16 = if needs_zip64(self.position) { 45 } else { 20 };
+        header.extend_from_slice(&version.to_le_bytes());
         header.extend_from_slice(&flags.to_le_bytes());
         header.extend_from_slice(&method.to_le_bytes());
         header.extend_from_slice(&dos_time.to_le_bytes());
@@ -221,19 +264,22 @@ impl<W: Write> ZipStreamWriter<W> {
         header.extend_from_slice(&0u32.to_le_bytes()); // compressed size -> descriptor
         header.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size -> descriptor
         header.extend_from_slice(&(encoded_name.len() as u16).to_le_bytes());
-        header.extend_from_slice(&0u16.to_le_bytes()); // no extra fields
+        let mut extra = Vec::new();
+        append_metadata(&mut extra, None, options.unix_mtime);
+        header.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         header.extend_from_slice(&encoded_name);
+        header.extend_from_slice(&extra);
 
         let header_offset = self.position;
-        self.emit(&header)?;
+        self.checked(|s| s.emit(&header))?;
 
-        let external_attrs = match options.unix_mode {
-            Some(mode) => (mode << 16) | 0x20,
-            None => 0x20,
-        };
+        let external_attrs = (options.unix_mode.unwrap_or_default() << 16)
+            | if name.ends_with('/') { 0x10 } else { 0x20 };
 
         self.current = Some(Pending {
             encoded_name,
+            comment,
+            unix_mtime: options.unix_mtime,
             flags,
             method,
             dos_date,
@@ -242,12 +288,16 @@ impl<W: Write> ZipStreamWriter<W> {
             external_attrs,
             encoder: match method {
                 METHOD_STORED => Encoder::Stored,
-                _ => new_deflate_encoder(options.compression_level),
+                _ => new_deflate_encoder(level),
             },
             crc: crc32fast::Hasher::new(),
             uncompressed: 0,
             compressed: 0,
-            out_buf: vec![0u8; OUT_BUF_SIZE],
+            out_buf: if method == METHOD_STORED {
+                Vec::new()
+            } else {
+                vec![0u8; OUT_BUF_SIZE]
+            },
         });
         Ok(())
     }
@@ -257,6 +307,13 @@ impl<W: Write> ZipStreamWriter<W> {
         let pending = self.current.as_mut().ok_or(Error::NoEntryInProgress)?;
         pending.crc.update(data);
         pending.uncompressed += data.len() as u64;
+
+        if matches!(pending.encoder, Encoder::Stored) {
+            self.sink.write_all(data).map_err(Error::Io)?;
+            pending.compressed += data.len() as u64;
+            self.position += data.len() as u64;
+            return Ok(());
+        }
 
         let produced = encode(&mut pending.encoder, &mut pending.out_buf, data, false)?;
         let compressed = produced.len() as u64;
@@ -269,6 +326,10 @@ impl<W: Write> ZipStreamWriter<W> {
 
     /// Flush the compressor, write the data descriptor and record the entry.
     fn end_entry(&mut self) -> Result<()> {
+        self.checked(Self::end_entry_inner)
+    }
+
+    fn end_entry_inner(&mut self) -> Result<()> {
         let mut pending = match self.current.take() {
             Some(pending) => pending,
             None => return Ok(()),
@@ -286,13 +347,10 @@ impl<W: Write> ZipStreamWriter<W> {
         }
 
         let crc32 = pending.crc.clone().finalize();
-        let mut descriptor = Vec::with_capacity(16);
-        descriptor.extend_from_slice(&DATA_DESCRIPTOR_SIG.to_le_bytes());
-        descriptor.extend_from_slice(&crc32.to_le_bytes());
-        descriptor.extend_from_slice(&(pending.compressed as u32).to_le_bytes());
-        descriptor.extend_from_slice(&(pending.uncompressed as u32).to_le_bytes());
+        let descriptor = data_descriptor(crc32, pending.compressed, pending.uncompressed, false);
         self.emit(&descriptor)?;
 
+        let zip64_offset = needs_zip64(pending.header_offset);
         self.records.push(CentralRecord {
             name: pending.encoded_name,
             flags: pending.flags,
@@ -304,11 +362,15 @@ impl<W: Write> ZipStreamWriter<W> {
             uncompressed_size: pending.uncompressed,
             header_offset: pending.header_offset,
             external_attrs: pending.external_attrs,
-            comment: Vec::new(),
+            comment: pending.comment,
             zip64_sizes: false,
-            zip64_offset: false,
-            version_made_by: crate::write::version_made_by(spec::ZIP_VERSION_STREAMING),
-            unix_mtime: None,
+            zip64_offset,
+            version_made_by: crate::write::version_made_by(if zip64_offset {
+                45
+            } else {
+                spec::ZIP_VERSION_STREAMING
+            }),
+            unix_mtime: pending.unix_mtime,
             aes: None,
         });
         Ok(())
@@ -340,7 +402,7 @@ impl<W: Write> StreamEntry<'_, W> {
 
 impl<W: Write> Write for StreamEntry<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.zip.push(buf) {
+        match self.zip.checked(|s| s.push(buf)) {
             Ok(()) => Ok(buf.len()),
             Err(Error::Io(error)) => Err(error),
             Err(error) => Err(std::io::Error::new(
@@ -351,7 +413,9 @@ impl<W: Write> Write for StreamEntry<'_, W> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.zip.sink.flush()
+        self.zip
+            .checked(|s| s.sink.flush().map_err(Error::Io))
+            .map_err(Into::into)
     }
 }
 

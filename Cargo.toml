@@ -1,6 +1,6 @@
 [package]
 name = "zipcore"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,6 @@ keywords = ["zip", "archive", "decompression", "parser"]
 categories = ["compression", "parser-implementations"]
 readme = "README.md"
 repository = "https://github.com/EdisonJwa/zipcore-rs"
-homepage = "https://github.com/EdisonJwa/zipcore-rs"
 documentation = "https://docs.rs/zipcore"
 # The review document is a development artefact, not part of the crate's public API surface.
 exclude = ["CODE_REVIEW.md", "ANALYSIS.md"]
@@ -19,32 +18,31 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-# Two dependencies, both chosen for stability rather than minimalism:
-#   * miniz_oxide is the pure-Rust miniz port (no C toolchain, no build script).
-#   * crc32fast is the standard CRC-32/ISO-HDLC implementation.
-# Neither is affected by the `zip` crate's mass yank, and both are mature and low-churn.
-# Exact resolved versions at the time of writing: miniz_oxide 0.9.1, crc32fast 1.5.2.
+# Directory-relative operations let extraction reject symlinks before creating children.
+# `cap-primitives`, `zeroize`, and `getrandom` establish the Rust 1.85 default-build floor.
+cap-primitives = "4.0.3"
+# Passwords are also used by the default ZipCrypto implementation.
+zeroize = "1.9.2"
 miniz_oxide = "0.9.1"
 crc32fast = "1.5.2"
-zstd = { version = "0.14.2", default-features = false, optional = true }
+zstd = { version = "0.14.5", default-features = false, optional = true }
 bzip2 = { version = "0.5.2", default-features = false, features = ["libbz2-rs-sys"], optional = true }
 # Alternative DEFLATE backend behind the `deflate-zlib-rs` feature. Measured roughly 2x faster
 # than miniz_oxide for compression; see the README's performance section.
 flate2 = { version = "1.1", default-features = false, optional = true }
 # WinZip AES dependencies, all behind `aes-crypto`. These require Rust 1.89+, so the feature raises
 # the crate's MSRV when enabled; the default build is unaffected.
-aes = { version = "0.9", optional = true }
+aes = { version = "0.9", features = ["zeroize"], optional = true }
 ctr = { version = "0.10", optional = true }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
 pbkdf2 = { version = "0.13", optional = true }
-zeroize = { version = "1.8", optional = true }
-# OS randomness for ZipCrypto headers and AES salts. 0.4 (not 0.2) so the crate tracks the
-# current release rather than pinning an old one to protect a compiler floor nobody is on.
+ctutils = { version = "0.4.9", optional = true }
+# OS randomness for ZipCrypto headers and AES salts.
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
-# Optional decoders. Each is a separate feature so the default build stays at three direct
-# dependencies; none of these is needed for the formats zips in the wild overwhelmingly use.
-lzma-rs = { version = "0.3", default-features = false, features = ["raw_decoder", "stream"], optional = true }
+# Streaming, memory-limited readers for ZIP methods 14 and 95. The XZ feature pulls sha2 0.11,
+# which raises this feature's measured MSRV to Rust 1.88.
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"], optional = true }
 deflate64 = { version = "0.1", optional = true }
 ppmd-rust = { version = "1.5", optional = true }
 
@@ -55,7 +53,7 @@ crc32fast = "1.5.2"
 miniz_oxide = "0.9.1"
 # Build fixtures whether or not the matching feature is on, so the "feature off" behaviour can be
 # tested as well as the "feature on" behaviour.
-zstd = { version = "0.14.2", default-features = false }
+zstd = { version = "0.14.5", default-features = false }
 bzip2 = { version = "0.5.2", default-features = false, features = ["libbz2-rs-sys"] }
 
 [features]
@@ -65,10 +63,10 @@ bzip2 = ["dep:bzip2"]
 # stays on miniz_oxide, which is already the faster of the two for inflate.
 deflate-zlib-rs = ["dep:flate2", "flate2?/zlib-rs"]
 # WinZip AES read and write. Raises the MSRV to 1.89 for this feature only.
-aes-crypto = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:pbkdf2", "dep:zeroize"]
+aes-crypto = ["dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:pbkdf2", "dep:ctutils"]
 # Decode-only methods. Encoding them is not worth carrying: they are rare in the wild, and the
 # archives that use them were written by other tools.
-lzma = ["dep:lzma-rs"]
+lzma = ["dep:lzma-rust2"]
 deflate64 = ["dep:deflate64"]
 ppmd = ["dep:ppmd-rust"]
 
