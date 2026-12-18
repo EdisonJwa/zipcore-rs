@@ -169,128 +169,139 @@ fn writing_an_encrypted_entry_without_a_password_fails() {
 #[cfg(feature = "aes-crypto")]
 mod aes {
     use super::*;
-    use ::aes::cipher::{KeyIvInit, StreamCipher};
-    use hmac::{Hmac, Mac};
-    use sha1::Sha1;
-    use std::io::Read;
+    #[cfg(any(
+        feature = "bzip2",
+        feature = "deflate64",
+        feature = "lzma",
+        feature = "zstd",
+        feature = "ppmd"
+    ))]
+    mod encrypted_codecs {
+        use super::*;
 
-    type HmacSha1 = Hmac<Sha1>;
+        use ::aes::cipher::{KeyIvInit, StreamCipher};
+        use hmac::{Hmac, Mac};
+        use sha1::Sha1;
+        use std::io::Read;
 
-    fn aes_encrypt(plaintext: &[u8], password: &[u8]) -> Vec<u8> {
-        let salt = [0x42u8; 16];
-        let mut key_material = [0u8; 66];
-        pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, 1000, &mut key_material);
-        let (encryption_key, rest) = key_material.split_at(32);
-        let (authentication_key, verifier) = rest.split_at(32);
+        type HmacSha1 = Hmac<Sha1>;
 
-        let mut counter = [0u8; 16];
-        counter[0] = 1;
-        let mut cipher =
-            ctr::Ctr128LE::<::aes::Aes256>::new_from_slices(encryption_key, &counter).unwrap();
-        let mut out = Vec::with_capacity(salt.len() + 2 + plaintext.len() + 10);
-        out.extend_from_slice(&salt);
-        out.extend_from_slice(verifier);
-        let payload_start = out.len();
-        out.extend_from_slice(plaintext);
-        cipher.apply_keystream(&mut out[payload_start..]);
+        fn aes_encrypt(plaintext: &[u8], password: &[u8]) -> Vec<u8> {
+            let salt = [0x42u8; 16];
+            let mut key_material = [0u8; 66];
+            pbkdf2::pbkdf2_hmac::<Sha1>(password, &salt, 1000, &mut key_material);
+            let (encryption_key, rest) = key_material.split_at(32);
+            let (authentication_key, verifier) = rest.split_at(32);
 
-        let mut mac = <HmacSha1 as hmac::KeyInit>::new_from_slice(authentication_key).unwrap();
-        mac.update(&out[payload_start..]);
-        let tag = mac.finalize().into_bytes();
-        out.extend_from_slice(&tag[..10]);
-        out
-    }
+            let mut counter = [0u8; 16];
+            counter[0] = 1;
+            let mut cipher =
+                ctr::Ctr128LE::<::aes::Aes256>::new_from_slices(encryption_key, &counter).unwrap();
+            let mut out = Vec::with_capacity(salt.len() + 2 + plaintext.len() + 10);
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(verifier);
+            let payload_start = out.len();
+            out.extend_from_slice(plaintext);
+            cipher.apply_keystream(&mut out[payload_start..]);
 
-    fn encrypted_archive(
-        actual_method: u16,
-        source_flags: u16,
-        compressed: &[u8],
-        uncompressed_size: u64,
-    ) -> Vec<u8> {
-        let name = b"payload.bin";
-        let sealed = aes_encrypt(compressed, b"fixture");
-        let flags = (source_flags & !((1 << 3) | 1)) | 1;
-        let mut extra = Vec::with_capacity(11);
-        extra.extend_from_slice(&0x9901u16.to_le_bytes());
-        extra.extend_from_slice(&7u16.to_le_bytes());
-        extra.extend_from_slice(&2u16.to_le_bytes()); // AE-2
-        extra.extend_from_slice(b"AE");
-        extra.push(3); // AES-256
-        extra.extend_from_slice(&actual_method.to_le_bytes());
+            let mut mac = <HmacSha1 as hmac::KeyInit>::new_from_slice(authentication_key).unwrap();
+            mac.update(&out[payload_start..]);
+            let tag = mac.finalize().into_bytes();
+            out.extend_from_slice(&tag[..10]);
+            out
+        }
 
-        let mut out = Vec::new();
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&99u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // AE-2 CRC
-        out.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-        out.extend_from_slice(name);
-        out.extend_from_slice(&extra);
-        out.extend_from_slice(&sealed);
+        fn encrypted_archive(
+            actual_method: u16,
+            source_flags: u16,
+            compressed: &[u8],
+            uncompressed_size: u64,
+        ) -> Vec<u8> {
+            let name = b"payload.bin";
+            let sealed = aes_encrypt(compressed, b"fixture");
+            let flags = (source_flags & !((1 << 3) | 1)) | 1;
+            let mut extra = Vec::with_capacity(11);
+            extra.extend_from_slice(&0x9901u16.to_le_bytes());
+            extra.extend_from_slice(&7u16.to_le_bytes());
+            extra.extend_from_slice(&2u16.to_le_bytes()); // AE-2
+            extra.extend_from_slice(b"AE");
+            extra.push(3); // AES-256
+            extra.extend_from_slice(&actual_method.to_le_bytes());
 
-        let cd_offset = out.len() as u64;
-        let mut central = Vec::new();
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&0x031eu16.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes());
-        central.extend_from_slice(&flags.to_le_bytes());
-        central.extend_from_slice(&99u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
-        central.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
-        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
-        central.extend_from_slice(name);
-        central.extend_from_slice(&extra);
-        let cd_size = central.len() as u64;
-        out.extend_from_slice(&central);
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&99u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // AE-2 CRC
+            out.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&extra);
+            out.extend_from_slice(&sealed);
 
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&(cd_size as u32).to_le_bytes());
-        out.extend_from_slice(&(cd_offset as u32).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
+            let cd_offset = out.len() as u64;
+            let mut central = Vec::new();
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&0x031eu16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&flags.to_le_bytes());
+            central.extend_from_slice(&99u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(name);
+            central.extend_from_slice(&extra);
+            let cd_size = central.len() as u64;
+            out.extend_from_slice(&central);
 
-    fn assert_encrypted_fixture_round_trips(fixture: &[u8], expected_method: u16) {
-        let mut source = Archive::new(Cursor::new(fixture.to_vec())).unwrap();
-        let entry = source.entries()[0].clone();
-        assert_eq!(entry.method(), expected_method);
-        let expected = source.read_entry(0).unwrap();
-        let mut compressed = Vec::new();
-        source
-            .raw_reader(0)
-            .unwrap()
-            .read_to_end(&mut compressed)
-            .unwrap();
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+            out.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
 
-        let bytes = encrypted_archive(
-            entry.method(),
-            entry.flags(),
-            &compressed,
-            expected.len() as u64,
-        );
-        let options = ReadOptions::default().with_password("fixture");
-        let mut encrypted = Archive::new_with_options(Cursor::new(bytes), options).unwrap();
-        assert!(encrypted.entries()[0].is_aes());
-        assert_eq!(encrypted.read_entry(0).unwrap(), expected);
+        pub(super) fn assert_encrypted_fixture_round_trips(fixture: &[u8], expected_method: u16) {
+            let mut source = Archive::new(Cursor::new(fixture.to_vec())).unwrap();
+            let entry = source.entries()[0].clone();
+            assert_eq!(entry.method(), expected_method);
+            let expected = source.read_entry(0).unwrap();
+            let mut compressed = Vec::new();
+            source
+                .raw_reader(0)
+                .unwrap()
+                .read_to_end(&mut compressed)
+                .unwrap();
+
+            let bytes = encrypted_archive(
+                entry.method(),
+                entry.flags(),
+                &compressed,
+                expected.len() as u64,
+            );
+            let options = ReadOptions::default().with_password("fixture");
+            let mut encrypted = Archive::new_with_options(Cursor::new(bytes), options).unwrap();
+            assert!(encrypted.entries()[0].is_aes());
+            assert_eq!(encrypted.read_entry(0).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -401,7 +412,10 @@ mod aes {
     #[cfg(feature = "deflate64")]
     #[test]
     fn encrypted_deflate64_entry_decodes() {
-        assert_encrypted_fixture_round_trips(common::codec_fixtures::SEVEN_ZIP_DEFLATE64, 9);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_DEFLATE64,
+            9,
+        );
     }
 
     #[cfg(feature = "bzip2")]
@@ -412,13 +426,16 @@ mod aes {
             "payload.txt",
             b"encrypted bzip2 payload ".repeat(100).as_slice(),
         );
-        assert_encrypted_fixture_round_trips(&builder.finish(), 12);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(&builder.finish(), 12);
     }
 
     #[cfg(feature = "lzma")]
     #[test]
     fn encrypted_lzma_entry_decodes() {
-        assert_encrypted_fixture_round_trips(common::codec_fixtures::SEVEN_ZIP_LZMA, 14);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_LZMA,
+            14,
+        );
     }
 
     #[cfg(feature = "zstd")]
@@ -429,18 +446,24 @@ mod aes {
             "payload.txt",
             b"encrypted zstd payload ".repeat(100).as_slice(),
         );
-        assert_encrypted_fixture_round_trips(&builder.finish(), 93);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(&builder.finish(), 93);
     }
 
     #[cfg(feature = "lzma")]
     #[test]
     fn encrypted_xz_entry_decodes() {
-        assert_encrypted_fixture_round_trips(common::codec_fixtures::SEVEN_ZIP_XZ, 95);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_XZ,
+            95,
+        );
     }
 
     #[cfg(feature = "ppmd")]
     #[test]
     fn encrypted_ppmd_entry_decodes() {
-        assert_encrypted_fixture_round_trips(common::codec_fixtures::SEVEN_ZIP_PPMD, 98);
+        encrypted_codecs::assert_encrypted_fixture_round_trips(
+            common::codec_fixtures::SEVEN_ZIP_PPMD,
+            98,
+        );
     }
 }
