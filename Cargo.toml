@@ -42,7 +42,7 @@ ctutils = { version = "0.4.9", optional = true }
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
 # Streaming, memory-limited readers for ZIP methods 14 and 95. The XZ feature pulls sha2 0.11,
 # which raises this feature's measured MSRV to Rust 1.88.
-lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"], optional = true }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"], optional = true }
 deflate64 = { version = "0.1", optional = true }
 ppmd-rust = { version = "1.6", optional = true }
 
